@@ -1,0 +1,319 @@
+#include "dustcode/config.hpp"
+#include "dustcode/json.hpp"
+
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <wincrypt.h>
+#else
+#include <pwd.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace dustcode {
+namespace {
+
+std::string get_env_str(const char* name) {
+#ifdef _WIN32
+    char* val = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&val, &len, name) == 0 && val != nullptr) {
+        std::string out(val);
+        std::free(val);
+        return out;
+    }
+    return "";
+#else
+    const char* val = std::getenv(name);
+    return val ? std::string(val) : std::string();
+#endif
+}
+
+std::string default_username() {
+#ifdef _WIN32
+    std::string u = get_env_str("USERNAME");
+    return u.empty() ? "dustcode_user" : u;
+#else
+    std::string u = get_env_str("USER");
+    if (!u.empty()) return u;
+    struct passwd* pw = ::getpwuid(::getuid());
+    if (pw && pw->pw_name) return pw->pw_name;
+    return "dustcode_user";
+#endif
+}
+
+#ifdef _WIN32
+static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string base64_encode(const uint8_t* data, size_t len) {
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+        if (i + 2 < len) v |= static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kB64[(v >> 18) & 0x3F]);
+        out.push_back(kB64[(v >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kB64[(v >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kB64[v & 0x3F] : '=');
+    }
+    return out;
+}
+
+std::vector<uint8_t> base64_decode(std::string_view s) {
+    std::vector<int> T(256, -1);
+    for (int i = 0; i < 64; ++i) T[static_cast<unsigned char>(kB64[i])] = i;
+    std::vector<uint8_t> out;
+    int val = 0, valb = -8;
+    for (unsigned char c : s) {
+        if (T[c] == -1) break;
+        val = (val << 6) + T[c];
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+#endif
+
+}  // namespace
+
+std::string AppConfig::api_base_url() const {
+    if (!custom_api_url.empty()) {
+        std::string u = custom_api_url;
+        size_t api_pos = u.find("/api/v1");
+        if (api_pos != std::string::npos) {
+            u.resize(api_pos);
+        }
+        while (!u.empty() && u.back() == '/') u.pop_back();
+        return u;
+    }
+    if (region == "eu" || region == "EU") {
+        return "https://eu.dust.tt";
+    }
+    return "https://dust.tt";
+}
+
+std::string approval_mode_to_string(ApprovalMode m) {
+    switch (m) {
+        case ApprovalMode::Suggest: return "suggest";
+        case ApprovalMode::AutoEdit: return "auto-edit";
+        case ApprovalMode::FullAuto: return "full-auto";
+    }
+    return "suggest";
+}
+
+std::optional<ApprovalMode> approval_mode_from_string(std::string_view s) {
+    if (s == "suggest") return ApprovalMode::Suggest;
+    if (s == "auto-edit" || s == "auto_edit") return ApprovalMode::AutoEdit;
+    if (s == "full-auto" || s == "full_auto" || s == "auto") return ApprovalMode::FullAuto;
+    return std::nullopt;
+}
+
+std::string auth_mode_to_string(AuthMode m) {
+    return (m == AuthMode::OAuthToken) ? "oauth" : "api_key";
+}
+
+AuthMode auth_mode_from_string(std::string_view s) {
+    return (s == "oauth") ? AuthMode::OAuthToken : AuthMode::ApiKey;
+}
+
+std::filesystem::path default_config_path() {
+#ifdef _WIN32
+    std::string appdata = get_env_str("APPDATA");
+    if (!appdata.empty()) {
+        return std::filesystem::path(appdata) / "DustCode" / "config.json";
+    }
+    std::string profile = get_env_str("USERPROFILE");
+    if (!profile.empty()) {
+        return std::filesystem::path(profile) / ".dustcode" / "config.json";
+    }
+    return std::filesystem::path("dustcode_config.json");
+#else
+    std::string xdg = get_env_str("XDG_CONFIG_HOME");
+    if (!xdg.empty()) {
+        return std::filesystem::path(xdg) / "dustcode" / "config.json";
+    }
+    std::string home = get_env_str("HOME");
+    if (!home.empty()) {
+        return std::filesystem::path(home) / ".config" / "dustcode" / "config.json";
+    }
+    return std::filesystem::path(".dustcode_config.json");
+#endif
+}
+
+std::string protect_secret(const std::string& plain) {
+    if (plain.empty()) return "";
+#ifdef _WIN32
+    DATA_BLOB in_blob{};
+    in_blob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()));
+    in_blob.cbData = static_cast<DWORD>(plain.size());
+    DATA_BLOB out_blob{};
+    if (CryptProtectData(&in_blob, L"DustCodeToken", nullptr, nullptr, nullptr,
+                         CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+        std::string encoded = "dpapi:" + base64_encode(out_blob.pbData, out_blob.cbData);
+        LocalFree(out_blob.pbData);
+        return encoded;
+    }
+#endif
+    return "plain:" + plain;
+}
+
+std::string unprotect_secret(const std::string& stored) {
+    if (stored.empty()) return "";
+    if (stored.rfind("plain:", 0) == 0) {
+        return stored.substr(6);
+    }
+#ifdef _WIN32
+    if (stored.rfind("dpapi:", 0) == 0) {
+        auto bytes = base64_decode(stored.substr(6));
+        if (bytes.empty()) return "";
+        DATA_BLOB in_blob{};
+        in_blob.pbData = bytes.data();
+        in_blob.cbData = static_cast<DWORD>(bytes.size());
+        DATA_BLOB out_blob{};
+        if (CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr,
+                               CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+            std::string plain(reinterpret_cast<char*>(out_blob.pbData), out_blob.cbData);
+            SecureZeroMemory(out_blob.pbData, out_blob.cbData);
+            LocalFree(out_blob.pbData);
+            return plain;
+        }
+        return "";
+    }
+#endif
+    return stored;
+}
+
+AppConfig load_config(const std::filesystem::path& path) {
+    AppConfig cfg;
+    cfg.username = default_username();
+
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return cfg;
+
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    auto parsed = Json::parse(ss.str());
+    if (!parsed || !parsed->is_object()) return cfg;
+
+    const Json& j = *parsed;
+    cfg.workspace_id = j.get("workspace_id").as_string_or("");
+    cfg.access_token = unprotect_secret(j.get("access_token").as_string_or(""));
+    cfg.auth_mode = auth_mode_from_string(j.get("auth_mode").as_string_or("api_key"));
+    cfg.region = j.get("region").as_string_or("us");
+    cfg.custom_api_url = j.get("custom_api_url").as_string_or("");
+    cfg.default_agent_id = j.get("default_agent_id").as_string_or("dust");
+    cfg.default_agent_name = j.get("default_agent_name").as_string_or("Dust");
+    if (j.contains("username") && j.get("username").is_string() && !j.get("username").as_string().empty()) {
+        cfg.username = j.get("username").as_string();
+    }
+    cfg.timezone = j.get("timezone").as_string_or("UTC");
+    if (auto am = approval_mode_from_string(j.get("approval_mode").as_string_or("suggest"))) {
+        cfg.approval_mode = *am;
+    }
+    cfg.max_tool_rounds = static_cast<int>(j.get("max_tool_rounds").as_int(20));
+    if (cfg.max_tool_rounds < 1) cfg.max_tool_rounds = 1;
+    if (cfg.max_tool_rounds > 100) cfg.max_tool_rounds = 100;
+
+    cfg.command_timeout_sec = static_cast<int>(j.get("command_timeout_sec").as_int(60));
+    if (cfg.command_timeout_sec < 5) cfg.command_timeout_sec = 5;
+    if (cfg.command_timeout_sec > 600) cfg.command_timeout_sec = 600;
+
+    cfg.allow_outside_workspace = j.get("allow_outside_workspace").as_bool(false);
+    return cfg;
+}
+
+bool save_config(const AppConfig& cfg, const std::filesystem::path& path, std::string* error_out) {
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            if (error_out) *error_out = "Failed to create config directory: " + ec.message();
+            return false;
+        }
+    }
+
+    Json j = Json::object();
+    j.set("workspace_id", cfg.workspace_id);
+    j.set("access_token", protect_secret(cfg.access_token));
+    j.set("auth_mode", auth_mode_to_string(cfg.auth_mode));
+    j.set("region", cfg.region);
+    if (!cfg.custom_api_url.empty()) j.set("custom_api_url", cfg.custom_api_url);
+    j.set("default_agent_id", cfg.default_agent_id);
+    j.set("default_agent_name", cfg.default_agent_name);
+    j.set("username", cfg.username);
+    j.set("timezone", cfg.timezone);
+    j.set("approval_mode", approval_mode_to_string(cfg.approval_mode));
+    j.set("max_tool_rounds", cfg.max_tool_rounds);
+    j.set("command_timeout_sec", cfg.command_timeout_sec);
+    j.set("allow_outside_workspace", cfg.allow_outside_workspace);
+
+    std::filesystem::path tmp_path = path;
+    tmp_path += ".tmp";
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            if (error_out) *error_out = "Failed to open config file for writing: " + tmp_path.string();
+            return false;
+        }
+        std::string serialized = j.dump(2) + "\n";
+        ofs.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+        if (!ofs) {
+            if (error_out) *error_out = "Failed while writing config file";
+            return false;
+        }
+    }
+
+#ifndef _WIN32
+    ::chmod(tmp_path.c_str(), 0600);
+#endif
+
+    std::filesystem::rename(tmp_path, path, ec);
+    if (ec) {
+        // Windows rename can fail if target exists; remove then rename.
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp_path, path, ec);
+        if (ec) {
+            if (error_out) *error_out = "Failed to replace config file: " + ec.message();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool delete_config(const std::filesystem::path& path) {
+    std::error_code ec;
+    return std::filesystem::remove(path, ec);
+}
+
+void apply_env_overrides(AppConfig& cfg) {
+    if (auto v = get_env_str("DUST_WORKSPACE_ID"); !v.empty()) cfg.workspace_id = v;
+    if (auto v = get_env_str("DUST_ACCESS_TOKEN"); !v.empty()) {
+        cfg.access_token = v;
+        cfg.auth_mode = AuthMode::OAuthToken;
+    } else if (auto v = get_env_str("DUST_API_KEY"); !v.empty()) {
+        cfg.access_token = v;
+        cfg.auth_mode = AuthMode::ApiKey;
+    }
+    if (auto v = get_env_str("DUST_REGION"); !v.empty()) cfg.region = v;
+    if (auto v = get_env_str("DUST_API_URL"); !v.empty()) cfg.custom_api_url = v;
+    if (auto v = get_env_str("DUST_AGENT"); !v.empty()) {
+        cfg.default_agent_id = v;
+        cfg.default_agent_name = v;
+    }
+}
+
+}  // namespace dustcode

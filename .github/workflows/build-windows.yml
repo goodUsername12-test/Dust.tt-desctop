@@ -1,0 +1,66 @@
+name: Build and Test DustCode
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Windows x64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (MSVC x64)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build Release (dustcode + dustcode_tests)
+        run: cmake --build build --config Release --parallel
+
+      - name: Run full unit and integration test suite
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify CLI smoke check
+        run: |
+          .\build\Release\dustcode.exe --version
+          .\build\Release\dustcode.exe --help
+
+      - name: Package Windows x64 release archive and SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item .\build\Release\dustcode.exe dist\dustcode.exe
+          Copy-Item README.md dist\README.md
+          Compress-Archive -Path dist\* -DestinationPath dustcode-windows-x64.zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 dustcode-windows-x64.zip).Hash
+          "$hash  dustcode-windows-x64.zip" | Out-File -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dustcode-windows-x64
+          path: |
+            dustcode-windows-x64.zip
+            SHA256SUMS.txt
+
+  build-linux:
+    name: Linux x64 (GCC + ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Run tests (Release)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run AddressSanitizer & UndefinedBehaviorSanitizer tests
+        run: make asan-test
