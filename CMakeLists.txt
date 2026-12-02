@@ -60,7 +60,9 @@ add_executable(dustcode_tests tests/test_main.cpp)
 target_link_libraries(dustcode_tests PRIVATE dustcode_core)
 if(MSVC)
     target_compile_options(dustcode_tests PRIVATE /W4 /WX /utf-8 /EHsc /sdl)
-    target_compile_definitions(dustcode_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    target_compile_definitions(dustcode_tests PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
+    )
     target_link_libraries(dustcode_tests PRIVATE ws2_32)
 else()
     target_compile_options(dustcode_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)

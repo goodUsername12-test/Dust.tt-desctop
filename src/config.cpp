@@ -304,8 +304,8 @@ void apply_env_overrides(AppConfig& cfg) {
     if (auto v = get_env_str("DUST_ACCESS_TOKEN"); !v.empty()) {
         cfg.access_token = v;
         cfg.auth_mode = AuthMode::OAuthToken;
-    } else if (auto v = get_env_str("DUST_API_KEY"); !v.empty()) {
-        cfg.access_token = v;
+    } else if (auto api_key = get_env_str("DUST_API_KEY"); !api_key.empty()) {
+        cfg.access_token = api_key;
         cfg.auth_mode = AuthMode::ApiKey;
     }
     if (auto v = get_env_str("DUST_REGION"); !v.empty()) cfg.region = v;
