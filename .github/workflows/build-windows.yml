@@ -6,53 +6,166 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+  issues: write
+
 jobs:
   build-windows:
     name: Windows x64 (MSVC)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+
+      - name: Set up MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: Configure CMake (MSVC x64)
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-
-      - name: Build Release (dustcode + dustcode_tests)
-        run: cmake --build build --config Release --parallel
-
-      - name: Run full unit and integration test suite
-        run: ctest --test-dir build -C Release --output-on-failure
-
-      - name: Verify CLI smoke check
-        run: |
-          .\build\Release\dustcode.exe --version
-          .\build\Release\dustcode.exe --help
-
-      - name: Package Windows x64 release archive and SHA-256
+        id: configure
+        continue-on-error: true
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Continue'
+          cmake --version
+          cl.exe 2>&1 | Select-Object -First 2
+          $ok = $false
+          cmake -S . -B build -A x64 *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\cmake_configure.log"
+          if ($LASTEXITCODE -eq 0) {
+            $ok = $true
+          } else {
+            Write-Host "Default VS generator failed; falling back to NMake Makefiles..."
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build
+            cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release *>&1 | Tee-Object -Append -FilePath "$env:RUNNER_TEMP\cmake_configure.log"
+            if ($LASTEXITCODE -eq 0) { $ok = $true }
+          }
+          if (-not $ok) { exit 1 }
+
+      - name: Build Release (dustcode + dustcode_tests)
+        id: build
+        if: steps.configure.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cmake --build build --config Release --parallel *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\cmake_build.log"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Run full unit and integration test suite
+        id: test
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          ctest --test-dir build -C Release --output-on-failure *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\ctest.log"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Verify CLI smoke check and stage standalone exe
+        id: smoke
+        if: steps.test.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path build -Recurse -Filter dustcode.exe | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $exe) { throw "dustcode.exe not found under build/" }
+          Write-Host "Found binary: $exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item .\build\Release\dustcode.exe dist\dustcode.exe
-          Copy-Item README.md dist\README.md
-          Compress-Archive -Path dist\* -DestinationPath dustcode-windows-x64.zip -Force
-          $hash = (Get-FileHash -Algorithm SHA256 dustcode-windows-x64.zip).Hash
-          "$hash  dustcode-windows-x64.zip" | Out-File -Encoding ascii SHA256SUMS.txt
+          Copy-Item $exe dist\dustcode.exe -Force
+          Copy-Item README.md dist\README.md -Force
+          Compress-Archive -Path dist\dustcode.exe,dist\README.md -DestinationPath dustcode-windows-x64.zip -Force
+
+          $exeSize = (Get-Item dist\dustcode.exe).Length
+          $exeHash = (Get-FileHash -Algorithm SHA256 dist\dustcode.exe).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 dustcode-windows-x64.zip).Hash.ToLowerInvariant()
+          @(
+            "$exeHash  dustcode.exe"
+            "$zipHash  dustcode-windows-x64.zip"
+          ) | Out-File -Encoding ascii SHA256SUMS.txt
+          Add-Content -Path $env:GITHUB_ENV -Value "DUSTCODE_EXE_BYTES=$exeSize"
+          Add-Content -Path $env:GITHUB_ENV -Value "DUSTCODE_EXE_SHA256=$exeHash"
           Get-Content SHA256SUMS.txt
 
-      - name: Upload Windows x64 artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload standalone dustcode.exe artifact
+        if: steps.smoke.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: dustcode-exe-windows-x64
+          path: dist/dustcode.exe
+          if-no-files-found: error
+
+      - name: Upload Windows x64 release archive
+        if: steps.smoke.outcome == 'success'
+        uses: actions/upload-artifact@v6
         with:
           name: dustcode-windows-x64
           path: |
             dustcode-windows-x64.zip
             SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Report CI result to Issue 1
+        if: always() && github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $hasIssue1 = $false
+          gh issue view 1 --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -eq 0) { $hasIssue1 = $true }
+          if (-not $hasIssue1) {
+            gh issue create --repo "$env:GITHUB_REPOSITORY" --title "DustCode Windows CI & Updates" --body "Automated CI logs and update channel for DustCode." *> $null
+          }
+          $report = @(
+            "CI-RESULT-WINDOWS run ${{ github.run_id }} commit $($env:GITHUB_SHA.Substring(0,7)) configure=${{ steps.configure.outcome }} build=${{ steps.build.outcome }} test=${{ steps.test.outcome }} smoke=${{ steps.smoke.outcome }}"
+            ""
+          )
+          if ($env:DUSTCODE_EXE_BYTES) {
+            $report += "dustcode.exe $($env:DUSTCODE_EXE_BYTES) bytes sha256=$($env:DUSTCODE_EXE_SHA256)"
+            $report += ""
+          }
+          foreach ($pair in @(
+            @('configure', "$env:RUNNER_TEMP\cmake_configure.log"),
+            @('build', "$env:RUNNER_TEMP\cmake_build.log"),
+            @('test', "$env:RUNNER_TEMP\ctest.log")
+          )) {
+            $label = $pair[0]
+            $file = $pair[1]
+            if (Test-Path $file) {
+              $txt = Get-Content $file -Raw
+              if ($txt -and ($txt -match 'error|FAILED|fatal|CMake Error')) {
+                $report += "### $label"
+                $report += '```'
+                $lines = (Get-Content $file | Select-Object -Last 120)
+                $report += ($lines -join "`n")
+                $report += '```'
+              }
+            }
+          }
+          $outPath = Join-Path $env:RUNNER_TEMP "win_report.md"
+          $joined = $report -join "`n"
+          $joined.Substring(0, [Math]::Min($joined.Length, 60000)) | Out-File -Encoding utf8 $outPath
+          gh issue comment 1 --repo "$env:GITHUB_REPOSITORY" --body-file $outPath
+
+      - name: Fail job if any Windows step failed
+        if: steps.configure.outcome != 'success' || steps.build.outcome != 'success' || steps.test.outcome != 'success' || steps.smoke.outcome != 'success'
+        shell: pwsh
+        run: exit 1
 
   build-linux:
     name: Linux x64 (GCC + ASan/UBSan)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configure & Build
         run: |
