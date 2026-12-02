@@ -7,6 +7,8 @@
 #include "dustcode/mcp_bridge.hpp"
 #include "dustcode/sse_parser.hpp"
 #include "dustcode/tool_loop.hpp"
+#include "dustcode/oauth.hpp"
+#include "dustcode/native_bridge.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -130,6 +132,14 @@ public:
 
     // Observable telemetry verified by tests
     std::atomic<int> validate_action_calls{0};
+    std::atomic<int> oauth_device_calls{0};
+    std::atomic<int> oauth_poll_calls{0};
+    std::atomic<int> oauth_refresh_calls{0};
+    std::atomic<int> answer_question_calls{0};
+    std::atomic<int> file_upload_calls{0};
+    std::string last_create_conv_body;
+    std::string last_validate_body;
+    std::string last_answer_body;
     std::atomic<int> mcp_register_calls{0};
     std::atomic<int> mcp_heartbeat_calls{0};
     std::atomic<int> mcp_deregister_calls{0};
@@ -224,9 +234,54 @@ private:
             arr.push_back(std::move(a));
             resp.set("agentConfigurations", std::move(arr));
             send_json(client_fd, 200, resp.dump());
+        } else if (method == "POST" && target == "/user_management/authorize/device") {
+            ++oauth_device_calls;
+            send_json(client_fd, 200, R"({"device_code":"dev_code_123","user_code":"DUST-9999","verification_uri":"https://auth.workos.test/device","verification_uri_complete":"https://auth.workos.test/device?user_code=DUST-9999","expires_in":600,"interval":1})");
+        } else if (method == "POST" && target == "/user_management/authenticate") {
+            // Build unsigned JWT with https://dust.tt/region = europe-west1 and far-future exp
+            // Header: {"alg":"none"} -> eyJhbGciOiJub25lIn0
+            // Payload: {"exp":4102444800,"sub":"usr_1","https://dust.tt/region":"europe-west1"}
+            const std::string jwt = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDAsInN1YiI6InVzcl8xIiwiaHR0cHM6Ly9kdXN0LnR0L3JlZ2lvbiI6ImV1cm9wZS13ZXN0MSJ9.sig";
+            if (body.find("grant_type=refresh_token") != std::string::npos) {
+                ++oauth_refresh_calls;
+                send_json(client_fd, 200, std::string("{\"access_token\":\"") + jwt + "\",\"refresh_token\":\"ref_tok_2\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+            } else {
+                int p = ++oauth_poll_calls;
+                if (p == 1) {
+                    send_json(client_fd, 400, R"({"error":"authorization_pending"})");
+                } else {
+                    send_json(client_fd, 200, std::string("{\"access_token\":\"") + jwt + "\",\"refresh_token\":\"ref_tok_1\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+                }
+            }
+        } else if (method == "GET" && target == "/api/v1/me") {
+            send_json(client_fd, 200, R"({"user":{"sId":"u_1","username":"kling","email":"kling@example.com","firstName":"Kling","lastName":"Master","fullName":"Kling Master","selectedWorkspace":"w_test","workspaces":[{"sId":"w_test","name":"Kling Workspace","role":"admin"},{"sId":"w_second","name":"Second Space","role":"user"}]}})");
+        } else if (method == "GET" && target.find("/assistant/conversations/conv_hist_1") != std::string::npos) {
+            send_json(client_fd, 200, R"({"conversation":{"sId":"conv_hist_1","title":"Build Desktop App","content":[[{"sId":"um_h1","type":"user_message","content":"Hi Dust","created":1733000001}],[{"sId":"am_h1","type":"agent_message","content":"Hello bro!","status":"succeeded","configuration":{"sId":"dust","name":"Dust"},"actions":[{"functionCallName":"github_list_issues"}]}]]}})");
+        } else if (method == "GET" && target.find("/assistant/conversations") != std::string::npos &&
+                   target.find("/events") == std::string::npos &&
+                   target.find("conv_test_001") == std::string::npos) {
+            send_json(client_fd, 200, R"({"conversations":[{"sId":"conv_hist_1","title":"Build Desktop App","visibility":"unlisted","created":1733000000,"updated":1733000100}]})");
+        } else if (method == "GET" && target.find("/spaces/spc_global/mcp_server_views") != std::string::npos) {
+            send_json(client_fd, 200, R"({"serverViews":[{"sId":"msv_gh","spaceId":"spc_global","name":"GitHub","serverType":"internal","server":{"sId":"srv_gh","name":"github","description":"GitHub workspace integration","tools":[{"name":"list_issues","description":"List issues","readOnlyHint":true}]}}]})");
+        } else if (method == "GET" && target.find("/spaces") != std::string::npos) {
+            send_json(client_fd, 200, R"({"spaces":[{"sId":"spc_global","name":"Company Data","kind":"global","isRestricted":false},{"sId":"vlt_proj1","name":"Continue","kind":"project","isRestricted":true}]})");
+        } else if (method == "GET" && target.find("/skills") != std::string::npos) {
+            send_json(client_fd, 200, R"({"skills":[{"sId":"sk_1","name":"Computer","userFacingDescription":"Run code in sandbox","status":"active","availability":"users_and_agents"}]})");
+        } else if (method == "GET" && target.find("/pods/vlt_proj1/files") != std::string::npos) {
+            send_json(client_fd, 200, R"({"files":["README.md","notes/plan.md"]})");
+        } else if (method == "POST" && target.find("/files/upload_bin") != std::string::npos) {
+            ++file_upload_calls;
+            send_json(client_fd, 200, R"({"file":{"sId":"fil_uploaded_1"}})");
+        } else if (method == "POST" && target.find("/files") != std::string::npos) {
+            send_json(client_fd, 200, R"({"file":{"sId":"fil_uploaded_1","uploadUrl":"/files/upload_bin"}})");
+        } else if (method == "POST" && target.find("/answer-question") != std::string::npos) {
+            ++answer_question_calls;
+            { std::lock_guard<std::mutex> lk(data_mutex); last_answer_body = body; }
+            send_json(client_fd, 200, R"({"success":true})");
         } else if (method == "POST" && target.find("/assistant/conversations") != std::string::npos &&
                    target.find("/messages") == std::string::npos &&
                    target.find("/cancel") == std::string::npos) {
+            { std::lock_guard<std::mutex> lk(data_mutex); last_create_conv_body = body; }
             conv_step_.store(1);
             Json resp = Json::object();
             Json conv = Json::object();
@@ -255,6 +310,7 @@ private:
             send_json(client_fd, 200, resp.dump());
         } else if (method == "POST" && target.find("/validate-action") != std::string::npos) {
             ++validate_action_calls;
+            { std::lock_guard<std::mutex> lk(data_mutex); last_validate_body = body; }
             send_json(client_fd, 200, R"({"success":true})");
         } else if (method == "GET" && target.find("/assistant/conversations/conv_test_001/events") != std::string::npos) {
             std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
@@ -680,6 +736,213 @@ void test_live_mock_dust_integration() {
     std::filesystem::remove_all(ws_dir, ec);
 }
 
+
+void test_oauth_models_spaces_and_native_bridge() {
+    // 1. Pure JWT claims + region normalization
+    const std::string eu_jwt = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDAsInN1YiI6InVzcl8xIiwiaHR0cHM6Ly9kdXN0LnR0L3JlZ2lvbiI6ImV1cm9wZS13ZXN0MSJ9.sig";
+    JwtClaims claims = extract_jwt_claims(eu_jwt);
+    CHECK(claims.valid);
+    CHECK(claims.exp == 4102444800LL);
+    CHECK(claims.region == "eu");
+    CHECK(claims.subject == "usr_1");
+    CHECK(normalize_dust_region("us-central1") == "us");
+    CHECK(normalize_dust_region("europe-west1") == "eu");
+
+    // 2. Multipart helper check
+    std::string boundary;
+    std::string mp = build_multipart_file_body("file", "demo.txt", "text/plain", "hello world", boundary);
+    CHECK(!boundary.empty());
+    CHECK(mp.find("filename=\"demo.txt\"") != std::string::npos);
+    CHECK(mp.find("hello world") != std::string::npos);
+
+    // 3. Full WorkOS OAuth + Dust v1 API + C ABI native_bridge end-to-end against MockDustServer
+    MockDustServer server;
+    CHECK(server.start());
+
+    std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "dustcode_v2_bridge_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    std::filesystem::path cfg_path = tmp_dir / "config.json";
+
+    CHECK(std::string(dc_version()) == "2.0.0");
+    DcHandle* h = dc_create(cfg_path.string().c_str(), tmp_dir.string().c_str());
+    CHECK(h != nullptr);
+
+    auto call_bridge = [h](const Json& req) -> Json {
+        char* raw = dc_call_json(h, req.dump().c_str());
+        CHECK(raw != nullptr);
+        auto parsed = Json::parse(raw ? raw : "");
+        dc_free_string(raw);
+        CHECK(parsed.has_value());
+        return parsed.value_or(Json::object());
+    };
+
+    // Configure local mock endpoints
+    {
+        Json req = Json::object();
+        req.set("cmd", "save_config");
+        req.set("customApiUrl", server.base_url());
+        req.set("workosBaseUrl", server.base_url());
+        Json r = call_bridge(req);
+        CHECK(r.get("ok").as_bool(false));
+    }
+
+    // OAuth Device Flow start + pending poll + success poll
+    std::string device_code;
+    {
+        Json req = Json::object();
+        req.set("cmd", "oauth_start_device");
+        Json r = call_bridge(req);
+        CHECK(r.get("ok").as_bool(false));
+        CHECK(r.get("userCode").as_string_or("") == "DUST-9999");
+        device_code = r.get("deviceCode").as_string_or("");
+        CHECK(device_code == "dev_code_123");
+    }
+    {
+        Json req = Json::object();
+        req.set("cmd", "oauth_poll_once");
+        req.set("deviceCode", device_code);
+        Json r1 = call_bridge(req);
+        CHECK(r1.get("ok").as_bool(false));
+        CHECK(r1.get("status").as_string_or("") == "pending");
+
+        Json r2 = call_bridge(req);
+        CHECK(r2.get("ok").as_bool(false));
+        CHECK(r2.get("status").as_string_or("") == "success");
+        CHECK(r2.get("region").as_string_or("") == "eu");
+    }
+
+    // Token refresh
+    {
+        Json req = Json::object();
+        req.set("cmd", "oauth_refresh");
+        Json r = call_bridge(req);
+        CHECK(r.get("ok").as_bool(false));
+        CHECK(server.oauth_refresh_calls.load() == 1);
+    }
+
+    // /api/v1/me + workspaces
+    {
+        Json req = Json::object();
+        req.set("cmd", "fetch_me");
+        Json r = call_bridge(req);
+        CHECK(r.get("ok").as_bool(false));
+        CHECK(r.get("user").get("email").as_string_or("") == "kling@example.com");
+        CHECK(r.get("workspaces").size() == 2);
+    }
+
+    // Spaces, Workspace Tools (MCP views), Skills, Pod files, Conversations
+    {
+        Json r_sp = call_bridge(Json::parse(R"({"cmd":"list_spaces"})").value());
+        CHECK(r_sp.get("ok").as_bool(false));
+        CHECK(r_sp.get("spaces").size() == 2);
+
+        Json r_tools = call_bridge(Json::parse(R"({"cmd":"list_workspace_tools"})").value());
+        CHECK(r_tools.get("ok").as_bool(false));
+        CHECK(r_tools.get("tools").size() == 1);
+        CHECK(r_tools.get("tools").at_index(0).get("name").as_string_or("") == "GitHub");
+
+        Json r_sk = call_bridge(Json::parse(R"({"cmd":"list_skills"})").value());
+        CHECK(r_sk.get("ok").as_bool(false));
+        CHECK(r_sk.get("skills").size() == 1);
+
+        Json r_pf = call_bridge(Json::parse(R"({"cmd":"list_pod_files","podId":"vlt_proj1"})").value());
+        CHECK(r_pf.get("ok").as_bool(false));
+        CHECK(r_pf.get("files").size() == 2);
+
+        Json r_convs = call_bridge(Json::parse(R"({"cmd":"list_conversations"})").value());
+        CHECK(r_convs.get("ok").as_bool(false));
+        CHECK(r_convs.get("conversations").size() == 1);
+
+        Json r_conv = call_bridge(Json::parse(R"({"cmd":"get_conversation","conversationId":"conv_hist_1"})").value());
+        CHECK(r_conv.get("ok").as_bool(false));
+        CHECK(r_conv.get("title").as_string_or("") == "Build Desktop App");
+        CHECK(r_conv.get("messages").size() == 2);
+    }
+
+    // Local file write, tree, read, upload_file
+    {
+        Json r_wr = call_bridge(Json::parse(R"({"cmd":"local_write_file","path":"demo.cpp","content":"int main(){return 0;}\n"})").value());
+        CHECK(r_wr.get("ok").as_bool(false));
+        CHECK(r_wr.get("diff").as_string_or("").find("+int main()") != std::string::npos);
+
+        Json r_rd = call_bridge(Json::parse(R"({"cmd":"local_read_file","path":"demo.cpp"})").value());
+        CHECK(r_rd.get("ok").as_bool(false));
+        CHECK(r_rd.get("content").as_string_or("").find("return 0;") != std::string::npos);
+
+        Json r_tree = call_bridge(Json::parse(R"({"cmd":"local_list_tree"})").value());
+        CHECK(r_tree.get("ok").as_bool(false));
+        CHECK(r_tree.get("entries").size() >= 1);
+
+        Json up_req = Json::object();
+        up_req.set("cmd", "upload_file");
+        up_req.set("path", (tmp_dir / "demo.cpp").string());
+        Json r_up = call_bridge(up_req);
+        CHECK(r_up.get("ok").as_bool(false));
+        CHECK(r_up.get("file").get("sId").as_string_or("") == "fil_uploaded_1");
+        CHECK(server.file_upload_calls.load() == 1);
+    }
+
+    // Set modelSelection + spaceId + verify validate-action sends "approved" string (NOT bool!)
+    {
+        call_bridge(Json::parse(R"({"cmd":"reset_conversation"})").value());
+        call_bridge(Json::parse(R"({"cmd":"set_session","agentSid":"dust","agentName":"Dust","modelProvider":"anthropic","modelId":"claude-sonnet-5-5","reasoningEffort":"high","spaceId":"vlt_proj1"})").value());
+        call_bridge(Json::parse(R"({"cmd":"set_approval_mode","mode":"full-auto"})").value());
+
+        struct EvCapture {
+            std::mutex m;
+            bool finished = false;
+            bool ok = false;
+            std::string tokens;
+        } cap;
+
+        dc_set_event_callback(h, [](const char* json_str, void* ud) {
+            auto* c = static_cast<EvCapture*>(ud);
+            auto p = Json::parse(json_str ? json_str : "");
+            if (!p || !p->is_object()) return;
+            std::string ev = p->get("event").as_string_or("");
+            std::lock_guard<std::mutex> lk(c->m);
+            if (ev == "token") c->tokens += p->get("text").as_string_or("");
+            if (ev == "turn_finished") {
+                c->finished = true;
+                c->ok = p->get("ok").as_bool(false);
+            }
+        }, &cap);
+
+        Json send_req = Json::parse(R"({"cmd":"send_turn_async","message":"Check my workspace","attachments":[{"sId":"fil_uploaded_1","filename":"demo.cpp","contentType":"text/plain"}]})").value();
+        Json sr = call_bridge(send_req);
+        CHECK(sr.get("ok").as_bool(false));
+
+        for (int i = 0; i < 100; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(cap.m);
+                if (cap.finished) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(cap.m);
+            CHECK(cap.finished);
+            CHECK(cap.ok);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(server.data_mutex);
+            CHECK(server.last_create_conv_body.find("claude-sonnet-5-5") != std::string::npos);
+            CHECK(server.last_create_conv_body.find("\"reasoningEffort\":\"high\"") != std::string::npos);
+            CHECK(server.last_create_conv_body.find("\"spaceId\":\"vlt_proj1\"") != std::string::npos);
+            CHECK(server.last_create_conv_body.find("fil_uploaded_1") != std::string::npos);
+            CHECK(server.last_validate_body.find("\"approved\":\"approved\"") != std::string::npos);
+        }
+    }
+
+    dc_destroy(h);
+    server.stop();
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -693,6 +956,8 @@ int main() {
     test_local_tools_and_config();
     std::cout << "Running test_live_mock_dust_integration...\n" << std::flush;
     test_live_mock_dust_integration();
+    std::cout << "Running test_oauth_models_spaces_and_native_bridge...\n" << std::flush;
+    test_oauth_models_spaces_and_native_bridge();
 
     std::cout << "DustCode test summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

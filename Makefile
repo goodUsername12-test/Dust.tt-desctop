@@ -1,5 +1,5 @@
 CXX ?= g++
-CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -Iinclude
+CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -Wshadow -Iinclude
 LDFLAGS := -pthread
 
 CORE_SRCS := \
@@ -8,10 +8,12 @@ CORE_SRCS := \
 	src/diff.cpp \
 	src/http_client.cpp \
 	src/config.cpp \
+	src/oauth.cpp \
 	src/dust_api.cpp \
 	src/local_tools.cpp \
 	src/mcp_bridge.cpp \
 	src/tool_loop.cpp \
+	src/native_bridge.cpp \
 	src/cli.cpp
 
 BUILD_DIR := build
@@ -38,7 +40,7 @@ test: $(BUILD_DIR)/dustcode $(BUILD_DIR)/dustcode_tests
 
 asan-test: | $(BUILD_DIR)
 	$(CXX) -std=c++20 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Wall -Wextra -Wpedantic -Werror -Wno-maybe-uninitialized -Iinclude \
+		-Wall -Wextra -Wpedantic -Werror -Wshadow -Wno-maybe-uninitialized -Iinclude \
 		$(CORE_SRCS) tests/test_main.cpp -o $(BUILD_DIR)/dustcode_tests_asan $(LDFLAGS)
 	./$(BUILD_DIR)/dustcode_tests_asan
 

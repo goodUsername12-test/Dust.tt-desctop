@@ -1,20 +1,131 @@
 #include "dustcode/dust_api.hpp"
+#include "dustcode/oauth.hpp"
 #include "dustcode/sse_parser.hpp"
 
 #include <chrono>
+#include <fstream>
+#include <sstream>
 #include <thread>
 
 namespace dustcode {
+namespace {
+
+int64_t current_epoch_sec() {
+    auto now = std::chrono::system_clock::now();
+    return std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+}
+
+std::string detect_mime_type(const std::filesystem::path& path) {
+    std::string ext = path.extension().string();
+    for (char& ch : ext) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".gif") return "image/gif";
+    if (ext == ".pdf") return "application/pdf";
+    if (ext == ".csv") return "text/csv";
+    if (ext == ".md" || ext == ".markdown") return "text/markdown";
+    if (ext == ".json") return "application/json";
+    if (ext == ".html" || ext == ".htm") return "text/html";
+    if (ext == ".xml") return "application/xml";
+    return "text/plain";
+}
+
+}  // namespace
+
+Json ModelSelection::to_json() const {
+    Json obj = Json::object();
+    obj.set("providerId", provider_id);
+    obj.set("modelId", model_id);
+    if (!reasoning_effort.empty()) {
+        obj.set("reasoningEffort", reasoning_effort);
+    }
+    return obj;
+}
 
 DustApiClient::DustApiClient(AppConfig config) : config_(std::move(config)) {}
 
+void DustApiClient::update_config(const AppConfig& config) {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    config_ = config;
+}
+
+AppConfig DustApiClient::config() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return config_;
+}
+
+void DustApiClient::set_token_refresh_callback(TokenRefreshCallback cb) {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    token_refresh_cb_ = std::move(cb);
+}
+
+bool DustApiClient::ensure_fresh_token(std::string* error_out) const {
+    AppConfig snap = config();
+    if (snap.auth_mode != AuthMode::OAuthToken || snap.refresh_token.empty()) {
+        return true;
+    }
+    if (snap.token_expires_at > 0 && current_epoch_sec() + 30 < snap.token_expires_at) {
+        return true;
+    }
+    if (snap.token_expires_at == 0 && !snap.access_token.empty()) {
+        JwtClaims claims = extract_jwt_claims(snap.access_token);
+        if (claims.valid && claims.exp > 0) {
+            {
+                std::lock_guard<std::mutex> lock(config_mutex_);
+                config_.token_expires_at = claims.exp;
+            }
+            if (current_epoch_sec() + 30 < claims.exp) {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    return force_refresh_token(error_out);
+}
+
+bool DustApiClient::force_refresh_token(std::string* error_out) const {
+    AppConfig snap = config();
+    if (snap.auth_mode != AuthMode::OAuthToken || snap.refresh_token.empty()) {
+        if (error_out) *error_out = "No OAuth refresh token configured";
+        return false;
+    }
+    OAuthTokenResult ref = oauth_refresh_tokens(http_, snap.refresh_token, snap.effective_workos_base_url());
+    if (!ref.ok()) {
+        if (error_out) *error_out = ref.error;
+        return false;
+    }
+    TokenRefreshCallback cb;
+    AppConfig updated;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        config_.access_token = ref.access_token;
+        if (!ref.refresh_token.empty()) config_.refresh_token = ref.refresh_token;
+        config_.token_expires_at = ref.expires_at;
+        if (!ref.region.empty() && config_.custom_api_url.empty()) {
+            config_.region = ref.region;
+        }
+        updated = config_;
+        cb = token_refresh_cb_;
+    }
+    if (cb) {
+        cb(updated);
+    }
+    return true;
+}
+
 HttpRequest DustApiClient::make_request(const std::string& method, const std::string& path,
                                         const std::string& body) const {
+    AppConfig snap = config();
     HttpRequest req;
     req.method = method;
-    req.url = config_.api_base_url() + path;
-    req.headers["Authorization"] = "Bearer " + config_.access_token;
+    req.url = snap.api_base_url() + path;
+    req.headers["Authorization"] = "Bearer " + snap.access_token;
     req.headers["Accept"] = "application/json";
+    req.headers["User-Agent"] = "DustCode Desktop/2.0.0";
     if (!body.empty()) {
         req.headers["Content-Type"] = "application/json";
         req.body = body;
@@ -22,11 +133,30 @@ HttpRequest DustApiClient::make_request(const std::string& method, const std::st
     return req;
 }
 
+HttpResponse DustApiClient::execute_with_auth_retry(const std::string& method,
+                                                    const std::string& path,
+                                                    const std::string& body) const {
+    ensure_fresh_token();
+    HttpResponse resp = http_.request(make_request(method, path, body));
+    if (resp.status_code == 401) {
+        AppConfig snap = config();
+        if (snap.auth_mode == AuthMode::OAuthToken && !snap.refresh_token.empty()) {
+            if (force_refresh_token()) {
+                resp = http_.request(make_request(method, path, body));
+            }
+        }
+    }
+    return resp;
+}
+
 Json DustApiClient::build_context(const std::vector<std::string>& client_mcp_server_ids) const {
+    AppConfig snap = config();
     Json ctx = Json::object();
-    ctx.set("username", config_.username.empty() ? "dustcode_user" : config_.username);
-    ctx.set("timezone", config_.timezone.empty() ? "UTC" : config_.timezone);
-    ctx.set("origin", "api");
+    ctx.set("username", snap.username.empty() ? "dustcode_user" : snap.username);
+    ctx.set("timezone", snap.timezone.empty() ? "UTC" : snap.timezone);
+    if (!snap.user_full_name.empty()) ctx.set("fullName", snap.user_full_name);
+    if (!snap.user_email.empty()) ctx.set("email", snap.user_email);
+    ctx.set("origin", snap.auth_mode == AuthMode::OAuthToken ? "cli" : "api");
     if (!client_mcp_server_ids.empty()) {
         Json ids = Json::array();
         for (const auto& id : client_mcp_server_ids) {
@@ -59,14 +189,71 @@ std::string DustApiClient::extract_api_error(const HttpResponse& resp) const {
     return "HTTP " + std::to_string(resp.status_code) + (snippet.empty() ? "" : ": " + snippet);
 }
 
+DustApiResult DustApiClient::get_me(UserProfile& out_user) const {
+    DustApiResult res;
+    out_user = UserProfile{};
+    HttpResponse resp = execute_with_auth_retry("GET", "/api/v1/me");
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    std::string parse_err;
+    auto parsed = Json::parse(resp.body, &parse_err);
+    if (!parsed || !parsed->is_object()) {
+        res.error = "Invalid JSON from /api/v1/me: " + parse_err;
+        return res;
+    }
+    const Json& u = parsed->contains("user") && parsed->get("user").is_object()
+                        ? parsed->get("user")
+                        : *parsed;
+    out_user.sid = u.get("sId").as_string_or("");
+    out_user.username = u.get("username").as_string_or("");
+    out_user.email = u.get("email").as_string_or("");
+    out_user.first_name = u.get("firstName").as_string_or("");
+    out_user.last_name = u.get("lastName").as_string_or("");
+    out_user.full_name = u.get("fullName").as_string_or("");
+    out_user.image = u.get("image").as_string_or("");
+    out_user.selected_workspace = u.get("selectedWorkspace").as_string_or("");
+    const Json& ws_arr = u.get("workspaces");
+    if (ws_arr.is_array()) {
+        for (const auto& ws : ws_arr.as_array()) {
+            if (!ws.is_object()) continue;
+            WorkspaceInfo wi;
+            wi.sid = ws.get("sId").as_string_or("");
+            wi.name = ws.get("name").as_string_or(wi.sid);
+            wi.role = ws.get("role").as_string_or("user");
+            if (!wi.sid.empty()) out_user.workspaces.push_back(std::move(wi));
+        }
+    }
+    res.ok = true;
+    res.data = std::move(*parsed);
+    return res;
+}
+
 DustApiResult DustApiClient::list_agents(std::vector<AgentInfo>& out_agents, const std::string& view) const {
     DustApiResult res;
     out_agents.clear();
-    std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) + "/assistant/agent_configurations";
-    if (!view.empty()) {
-        path += "?view=" + url_encode(view);
+    AppConfig snap = config();
+    std::string effective_view = view;
+    if (effective_view.empty()) {
+        effective_view = (snap.auth_mode == AuthMode::OAuthToken) ? "list" : "all";
     }
-    HttpResponse resp = http_.request(make_request("GET", path));
+
+    auto fetch_view = [&](const std::string& v) -> HttpResponse {
+        std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/assistant/agent_configurations";
+        if (!v.empty()) {
+            path += "?view=" + url_encode(v);
+        }
+        return execute_with_auth_retry("GET", path);
+    };
+
+    HttpResponse resp = fetch_view(effective_view);
+    if (!resp.ok() && (resp.status_code == 400 || resp.status_code == 401) && effective_view == "list") {
+        // Fallback to view=all for workspace API keys
+        resp = fetch_view("all");
+    }
+
     res.status_code = resp.status_code;
     if (!resp.ok()) {
         res.error = extract_api_error(resp);
@@ -88,6 +275,8 @@ DustApiResult DustApiClient::list_agents(std::vector<AgentInfo>& out_agents, con
             info.description = item.get("description").as_string_or("");
             info.status = item.get("status").as_string_or("");
             info.scope = item.get("scope").as_string_or("");
+            info.picture_url = item.get("pictureUrl").as_string_or("");
+            info.user_favorite = item.get("userFavorite").as_bool(false);
             const Json& model = item.get("model");
             if (model.is_object()) {
                 info.provider_id = model.get("providerId").as_string_or("");
@@ -103,16 +292,157 @@ DustApiResult DustApiClient::list_agents(std::vector<AgentInfo>& out_agents, con
     return res;
 }
 
+DustApiResult DustApiClient::list_conversations(std::vector<ConversationSummary>& out_convs) const {
+    DustApiResult res;
+    out_convs.clear();
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/assistant/conversations";
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    std::string parse_err;
+    auto parsed = Json::parse(resp.body, &parse_err);
+    if (!parsed || !parsed->is_object()) {
+        res.error = "Invalid JSON from list_conversations: " + parse_err;
+        return res;
+    }
+    const Json& arr = parsed->get("conversations");
+    if (arr.is_array()) {
+        for (const auto& c : arr.as_array()) {
+            if (!c.is_object()) continue;
+            std::string vis = c.get("visibility").as_string_or("");
+            if (vis == "deleted") continue;
+            ConversationSummary cs;
+            cs.sid = c.get("sId").as_string_or("");
+            cs.title = c.get("title").as_string_or("Untitled conversation");
+            if (cs.title.empty()) cs.title = "Untitled conversation";
+            cs.visibility = vis;
+            cs.space_id = c.get("spaceId").as_string_or("");
+            cs.created = c.get("created").as_int(0);
+            cs.updated = c.get("updated").as_int(cs.created);
+            if (!cs.sid.empty()) out_convs.push_back(std::move(cs));
+        }
+    }
+    res.ok = true;
+    res.data = std::move(*parsed);
+    return res;
+}
+
+DustApiResult DustApiClient::get_conversation(const std::string& conversation_id,
+                                              std::string& out_title,
+                                              std::vector<ConversationMessageRecord>& out_messages) const {
+    DustApiResult res;
+    out_title.clear();
+    out_messages.clear();
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id);
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    std::string parse_err;
+    auto parsed = Json::parse(resp.body, &parse_err);
+    if (!parsed || !parsed->is_object()) {
+        res.error = "Invalid JSON from get_conversation: " + parse_err;
+        return res;
+    }
+    const Json& conv = parsed->get("conversation");
+    out_title = conv.get("title").as_string_or("Untitled conversation");
+    const Json& groups = conv.get("content");
+    if (groups.is_array()) {
+        for (const auto& group : groups.as_array()) {
+            if (!group.is_array() || group.empty()) continue;
+            // Take the latest version in each message version group
+            const Json& m = group.at_index(group.size() - 1);
+            if (!m.is_object()) continue;
+            std::string mtype = m.get("type").as_string_or("");
+            if (mtype != "user_message" && mtype != "human" && mtype != "agent_message" && mtype != "content_fragment") {
+                continue;
+            }
+            ConversationMessageRecord rec;
+            rec.sid = m.get("sId").as_string_or("");
+            rec.type = (mtype == "human") ? "user_message" : mtype;
+            rec.content = m.get("content").as_string_or("");
+            rec.status = m.get("status").as_string_or("");
+            rec.created = m.get("created").as_int(0);
+            if (rec.type == "user_message") {
+                if (m.get("user").is_object()) {
+                    rec.author_name = m.get("user").get("fullName").as_string_or(
+                        m.get("user").get("firstName").as_string_or("You"));
+                } else {
+                    rec.author_name = m.get("context").get("username").as_string_or("You");
+                }
+            } else if (rec.type == "agent_message") {
+                const Json& cfg_obj = m.get("configuration");
+                if (cfg_obj.is_object()) {
+                    rec.author_name = cfg_obj.get("name").as_string_or("Agent");
+                    rec.agent_sid = cfg_obj.get("sId").as_string_or("");
+                } else {
+                    rec.author_name = "Agent";
+                }
+                const Json& acts = m.get("actions");
+                if (acts.is_array()) {
+                    for (const auto& act : acts.as_array()) {
+                        if (!act.is_object()) continue;
+                        std::string aname = act.get("functionCallName").as_string_or(
+                            act.get("type").as_string_or("tool"));
+                        rec.tool_summaries.push_back(aname);
+                    }
+                }
+            } else if (rec.type == "content_fragment") {
+                rec.author_name = "Attachment";
+                rec.content = m.get("title").as_string_or("Attached file");
+            }
+            out_messages.push_back(std::move(rec));
+        }
+    }
+    res.ok = true;
+    res.data = std::move(*parsed);
+    return res;
+}
+
+DustApiResult DustApiClient::update_conversation_title(const std::string& conversation_id,
+                                                       const std::string& title) const {
+    DustApiResult res;
+    AppConfig snap = config();
+    Json payload = Json::object();
+    payload.set("title", title);
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id);
+    HttpResponse resp = execute_with_auth_retry("PATCH", path, payload.dump());
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
 DustApiResult DustApiClient::create_conversation(const std::string& content,
                                                  const std::string& agent_sid,
                                                  const std::vector<std::string>& client_mcp_server_ids,
                                                  ConversationRef& out_ref,
-                                                 const std::string& title) const {
+                                                 const std::string& title,
+                                                 const std::optional<ModelSelection>& model_selection,
+                                                 const std::string& space_id,
+                                                 const std::vector<UploadedFileInfo>& attachments) const {
     DustApiResult res;
+    AppConfig snap = config();
     Json payload = Json::object();
     if (!title.empty()) {
         payload.set("title", title);
     }
+    if (!space_id.empty()) {
+        payload.set("spaceId", space_id);
+    }
+    payload.set("visibility", "unlisted");
     payload.set("blocking", false);
     payload.set("skipToolsValidation", false);
 
@@ -126,10 +456,28 @@ DustApiResult DustApiClient::create_conversation(const std::string& content,
     }
     msg.set("mentions", std::move(mentions));
     msg.set("context", build_context(client_mcp_server_ids));
+    if (model_selection.has_value() && model_selection->is_set()) {
+        msg.set("modelSelection", model_selection->to_json());
+    }
     payload.set("message", std::move(msg));
 
-    std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) + "/assistant/conversations";
-    HttpResponse resp = http_.request(make_request("POST", path, payload.dump()));
+    if (!attachments.empty()) {
+        Json frags = Json::array();
+        for (const auto& att : attachments) {
+            if (att.sid.empty()) continue;
+            Json cf = Json::object();
+            cf.set("title", att.filename.empty() ? att.sid : att.filename);
+            cf.set("fileId", att.sid);
+            cf.set("context", build_context({}));
+            frags.push_back(std::move(cf));
+        }
+        if (!frags.empty()) {
+            payload.set("contentFragments", std::move(frags));
+        }
+    }
+
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/assistant/conversations";
+    HttpResponse resp = execute_with_auth_retry("POST", path, payload.dump());
     res.status_code = resp.status_code;
     if (!resp.ok()) {
         res.error = extract_api_error(resp);
@@ -147,7 +495,6 @@ DustApiResult DustApiClient::create_conversation(const std::string& content,
     out_ref.conversation_id = conv.get("sId").as_string_or("");
     out_ref.user_message_id = parsed->get("message").get("sId").as_string_or("");
 
-    // Fallback: inspect conversation.content nested arrays for message IDs if top-level message is absent
     if (conv.get("content").is_array()) {
         for (const auto& group : conv.get("content").as_array()) {
             if (!group.is_array()) continue;
@@ -177,8 +524,10 @@ DustApiResult DustApiClient::post_message(const std::string& conversation_id,
                                           const std::string& content,
                                           const std::string& agent_sid,
                                           const std::vector<std::string>& client_mcp_server_ids,
-                                          ConversationRef& out_ref) const {
+                                          ConversationRef& out_ref,
+                                          const std::optional<ModelSelection>& model_selection) const {
     DustApiResult res;
+    AppConfig snap = config();
     Json payload = Json::object();
     payload.set("content", content);
     Json mentions = Json::array();
@@ -189,10 +538,13 @@ DustApiResult DustApiClient::post_message(const std::string& conversation_id,
     }
     payload.set("mentions", std::move(mentions));
     payload.set("context", build_context(client_mcp_server_ids));
+    if (model_selection.has_value() && model_selection->is_set()) {
+        payload.set("modelSelection", model_selection->to_json());
+    }
 
-    std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) +
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
                        "/assistant/conversations/" + url_encode(conversation_id) + "/messages";
-    HttpResponse resp = http_.request(make_request("POST", path, payload.dump()));
+    HttpResponse resp = execute_with_auth_retry("POST", path, payload.dump());
     res.status_code = resp.status_code;
     if (!resp.ok()) {
         res.error = extract_api_error(resp);
@@ -232,7 +584,9 @@ DustApiResult DustApiClient::stream_conversation_events(
             return res;
         }
 
-        std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) +
+        ensure_fresh_token();
+        AppConfig snap = config();
+        std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
                            "/assistant/conversations/" + url_encode(conversation_id) + "/events";
         if (!last_event_id.empty()) {
             path += "?lastEventId=" + url_encode(last_event_id);
@@ -253,7 +607,7 @@ DustApiResult DustApiClient::stream_conversation_events(
             }
             auto parsed = Json::parse(ev.data);
             if (!parsed || !parsed->is_object()) {
-                return true;  // Ignore non-JSON keepalive frames safely
+                return true;
             }
             DustStreamEvent dse;
             dse.event_id = parsed->get("eventId").as_string_or(ev.id);
@@ -275,12 +629,67 @@ DustApiResult DustApiClient::stream_conversation_events(
             if (dse.action_id.empty() && data.get("action").is_object()) {
                 dse.action_id = data.get("action").get("sId").as_string_or("");
             }
+            dse.action_stake = data.get("stake").as_string_or("");
             if (data.get("action").is_object()) {
-                dse.action_name = data.get("action").get("functionCallName").as_string_or(
-                    data.get("action").get("type").as_string_or(""));
-            } else {
-                dse.action_name = data.get("metadata").get("toolName").as_string_or(
-                    data.get("toolName").as_string_or(""));
+                const Json& act = data.get("action");
+                dse.action_name = act.get("functionCallName").as_string_or(
+                    act.get("type").as_string_or(""));
+                if (act.get("displayLabels").is_object()) {
+                    dse.action_display_label = act.get("displayLabels").get("running").as_string_or(
+                        act.get("displayLabels").get("done").as_string_or(""));
+                }
+                if (act.contains("params") && act.get("params").is_object()) {
+                    dse.action_inputs_json = act.get("params").dump();
+                }
+            }
+            if (data.get("metadata").is_object()) {
+                const Json& meta = data.get("metadata");
+                if (dse.action_name.empty()) {
+                    dse.action_name = meta.get("toolName").as_string_or("");
+                }
+                dse.action_server_name = meta.get("mcpServerDisplayName").as_string_or(
+                    meta.get("mcpServerName").as_string_or(""));
+            }
+            if (dse.action_name.empty()) {
+                dse.action_name = data.get("toolName").as_string_or("");
+            }
+            if (dse.action_inputs_json.empty() && data.contains("inputs") && data.get("inputs").is_object()) {
+                dse.action_inputs_json = data.get("inputs").dump();
+            }
+            if (dse.type == "conversation_title") {
+                dse.conversation_title = data.get("title").as_string_or("");
+            }
+            if (dse.type == "tool_notification" && data.get("notification").is_object()) {
+                dse.action_display_label = data.get("notification").get("message").as_string_or(
+                    data.get("notification").get("description").as_string_or(""));
+            }
+            if (dse.type == "tool_ask_user_question" && data.get("question").is_object()) {
+                const Json& q = data.get("question");
+                UserQuestionPayload qp;
+                qp.question = q.get("question").as_string_or("");
+                qp.context = q.get("context").as_string_or("");
+                qp.multi_select = q.get("multiSelect").as_bool(false);
+                if (q.get("options").is_array()) {
+                    for (const auto& opt : q.get("options").as_array()) {
+                        if (!opt.is_object()) continue;
+                        UserQuestionOption uo;
+                        uo.label = opt.get("label").as_string_or("");
+                        uo.description = opt.get("description").as_string_or("");
+                        if (!uo.label.empty()) qp.options.push_back(std::move(uo));
+                    }
+                }
+                dse.question = std::move(qp);
+            }
+            if (dse.type == "tool_personal_auth_required" && data.get("authError").is_object()) {
+                const Json& ae = data.get("authError");
+                PersonalAuthErrorInfo pa;
+                pa.mcp_server_id = ae.get("mcpServerId").as_string_or("");
+                pa.provider = ae.get("provider").as_string_or("");
+                pa.scope = ae.get("scope").as_string_or("");
+                pa.tool_name = ae.get("toolName").as_string_or("");
+                pa.message = ae.get("message").as_string_or("");
+                pa.mcp_server_display_name = dse.action_server_name.empty() ? pa.provider : dse.action_server_name;
+                dse.personal_auth = std::move(pa);
             }
             if (data.get("error").is_object()) {
                 dse.error_code = data.get("error").get("code").as_string_or("");
@@ -308,17 +717,21 @@ DustApiResult DustApiClient::stream_conversation_events(
             res.error = "Stream cancelled";
             return res;
         }
+        if (resp.status_code == 401 && snap.auth_mode == AuthMode::OAuthToken && !snap.refresh_token.empty()) {
+            if (force_refresh_token()) {
+                ++reconnects;
+                continue;
+            }
+        }
         if (!resp.ok()) {
             res.error = extract_api_error(resp);
             return res;
         }
         if (saw_done_frame) {
-            // Dust closes SSE connections periodically with `data: done`; reconnect with lastEventId.
             ++reconnects;
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             continue;
         }
-        // Stream ended cleanly without requesting further reconnect
         res.ok = true;
         return res;
     }
@@ -332,15 +745,78 @@ DustApiResult DustApiClient::validate_action(const std::string& conversation_id,
                                              const std::string& message_id,
                                              const std::string& action_id,
                                              bool approved) const {
+    return validate_action_decision(conversation_id, message_id, action_id,
+                                    approved ? "approved" : "rejected");
+}
+
+DustApiResult DustApiClient::validate_action_decision(const std::string& conversation_id,
+                                                      const std::string& message_id,
+                                                      const std::string& action_id,
+                                                      const std::string& decision) const {
     DustApiResult res;
+    AppConfig snap = config();
     Json payload = Json::object();
     payload.set("actionId", action_id);
-    payload.set("approved", approved);
+    payload.set("approved", decision);
 
-    std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) +
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
                        "/assistant/conversations/" + url_encode(conversation_id) +
                        "/messages/" + url_encode(message_id) + "/validate-action";
-    HttpResponse resp = http_.request(make_request("POST", path, payload.dump()));
+    HttpResponse resp = execute_with_auth_retry("POST", path, payload.dump());
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    res.ok = true;
+    if (auto p = Json::parse(resp.body)) res.data = std::move(*p);
+    return res;
+}
+
+DustApiResult DustApiClient::answer_user_question(const std::string& conversation_id,
+                                                  const std::string& message_id,
+                                                  const std::string& action_id,
+                                                  const std::vector<int>& selected_options,
+                                                  const std::string& custom_response) const {
+    DustApiResult res;
+    AppConfig snap = config();
+    Json payload = Json::object();
+    payload.set("actionId", action_id);
+    Json ans = Json::object();
+    Json opts = Json::array();
+    for (int idx : selected_options) opts.push_back(idx);
+    ans.set("selectedOptions", std::move(opts));
+    if (!custom_response.empty()) {
+        ans.set("customResponse", custom_response);
+    }
+    payload.set("answer", std::move(ans));
+
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id) +
+                       "/messages/" + url_encode(message_id) + "/answer-question";
+    HttpResponse resp = execute_with_auth_retry("POST", path, payload.dump());
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    res.ok = true;
+    if (auto p = Json::parse(resp.body)) res.data = std::move(*p);
+    return res;
+}
+
+DustApiResult DustApiClient::retry_message(const std::string& conversation_id,
+                                           const std::string& message_id,
+                                           bool blocked_only) const {
+    DustApiResult res;
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id) +
+                       "/messages/" + url_encode(message_id) + "/retry";
+    if (blocked_only) {
+        path += "?blocked_only=true";
+    }
+    HttpResponse resp = execute_with_auth_retry("POST", path, "{}");
     res.status_code = resp.status_code;
     if (!resp.ok()) {
         res.error = extract_api_error(resp);
@@ -354,14 +830,15 @@ DustApiResult DustApiClient::validate_action(const std::string& conversation_id,
 DustApiResult DustApiClient::cancel_messages(const std::string& conversation_id,
                                              const std::vector<std::string>& message_ids) const {
     DustApiResult res;
+    AppConfig snap = config();
     Json payload = Json::object();
     Json ids = Json::array();
     for (const auto& id : message_ids) ids.push_back(id);
     payload.set("messageIds", std::move(ids));
 
-    std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) +
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
                        "/assistant/conversations/" + url_encode(conversation_id) + "/cancel";
-    HttpResponse resp = http_.request(make_request("POST", path, payload.dump()));
+    HttpResponse resp = execute_with_auth_retry("POST", path, payload.dump());
     res.status_code = resp.status_code;
     if (!resp.ok()) {
         res.error = extract_api_error(resp);
@@ -371,12 +848,258 @@ DustApiResult DustApiClient::cancel_messages(const std::string& conversation_id,
     return res;
 }
 
+DustApiResult DustApiClient::list_spaces(std::vector<SpaceInfo>& out_spaces, bool include_projects) const {
+    DustApiResult res;
+    out_spaces.clear();
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/spaces";
+    if (include_projects) {
+        path += "?kinds=system,global,regular,project";
+    }
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    std::string parse_err;
+    auto parsed = Json::parse(resp.body, &parse_err);
+    if (!parsed || !parsed->is_object()) {
+        res.error = "Invalid JSON from list_spaces: " + parse_err;
+        return res;
+    }
+    const Json& arr = parsed->get("spaces");
+    if (arr.is_array()) {
+        for (const auto& s : arr.as_array()) {
+            if (!s.is_object()) continue;
+            SpaceInfo si;
+            si.sid = s.get("sId").as_string_or("");
+            si.name = s.get("name").as_string_or(si.sid);
+            si.kind = s.get("kind").as_string_or("regular");
+            si.is_restricted = s.get("isRestricted").as_bool(false);
+            if (!si.sid.empty()) out_spaces.push_back(std::move(si));
+        }
+    }
+    res.ok = true;
+    res.data = std::move(*parsed);
+    return res;
+}
+
+DustApiResult DustApiClient::list_mcp_server_views(const std::string& space_id,
+                                                   std::vector<McpServerViewInfo>& out_views,
+                                                   bool include_auto) const {
+    DustApiResult res;
+    out_views.clear();
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/spaces/" + url_encode(space_id) +
+                       "/mcp_server_views?includeAuto=" + (include_auto ? "true" : "false");
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    std::string parse_err;
+    auto parsed = Json::parse(resp.body, &parse_err);
+    if (!parsed || !parsed->is_object()) {
+        res.error = "Invalid JSON from list_mcp_server_views: " + parse_err;
+        return res;
+    }
+    const Json& arr = parsed->contains("serverViews") ? parsed->get("serverViews") : parsed->get("spaces");
+    if (arr.is_array()) {
+        for (const auto& item : arr.as_array()) {
+            if (!item.is_object()) continue;
+            McpServerViewInfo v;
+            v.sid = item.get("sId").as_string_or("");
+            v.space_id = item.get("spaceId").as_string_or(space_id);
+            v.server_type = item.get("serverType").as_string_or("internal");
+            const Json& srv = item.get("server");
+            if (srv.is_object()) {
+                v.server_name = srv.get("name").as_string_or("");
+                v.name = item.get("name").as_string_or(v.server_name);
+                v.description = item.get("description").as_string_or(srv.get("description").as_string_or(""));
+                v.icon = srv.get("icon").as_string_or("");
+                if (srv.get("authorization").is_object()) {
+                    v.auth_provider = srv.get("authorization").get("provider").as_string_or("");
+                }
+                if (srv.get("tools").is_array()) {
+                    for (const auto& t : srv.get("tools").as_array()) {
+                        if (!t.is_object()) continue;
+                        McpToolBrief tb;
+                        tb.name = t.get("name").as_string_or("");
+                        tb.description = t.get("description").as_string_or("");
+                        tb.read_only = t.get("readOnlyHint").as_bool(false);
+                        if (!tb.name.empty()) v.tools.push_back(std::move(tb));
+                    }
+                }
+            } else {
+                v.name = item.get("name").as_string_or(v.sid);
+                v.description = item.get("description").as_string_or("");
+            }
+            if (!v.sid.empty()) out_views.push_back(std::move(v));
+        }
+    }
+    res.ok = true;
+    res.data = std::move(*parsed);
+    return res;
+}
+
+DustApiResult DustApiClient::list_skills(std::vector<SkillInfo>& out_skills) const {
+    DustApiResult res;
+    out_skills.clear();
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/skills";
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    auto parsed = Json::parse(resp.body);
+    if (!parsed || !parsed->is_object()) {
+        res.error = "Invalid JSON from list_skills";
+        return res;
+    }
+    const Json& arr = parsed->get("skills");
+    if (arr.is_array()) {
+        for (const auto& sk : arr.as_array()) {
+            if (!sk.is_object()) continue;
+            SkillInfo info;
+            info.sid = sk.get("sId").as_string_or("");
+            info.name = sk.get("name").as_string_or("");
+            info.description = sk.get("userFacingDescription").as_string_or(
+                sk.get("agentFacingDescription").as_string_or(""));
+            info.status = sk.get("status").as_string_or("active");
+            info.availability = sk.get("availability").as_string_or("");
+            if (!info.sid.empty()) out_skills.push_back(std::move(info));
+        }
+    }
+    res.ok = true;
+    res.data = std::move(*parsed);
+    return res;
+}
+
+DustApiResult DustApiClient::list_pod_files(const std::string& pod_id, std::vector<std::string>& out_files) const {
+    DustApiResult res;
+    out_files.clear();
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/pods/" + url_encode(pod_id) + "/files";
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    auto parsed = Json::parse(resp.body);
+    if (!parsed || !parsed->is_object()) {
+        res.error = "Invalid JSON from list_pod_files";
+        return res;
+    }
+    if (parsed->get("files").is_array()) {
+        for (const auto& item : parsed->get("files").as_array()) {
+            if (item.is_string()) out_files.push_back(item.as_string());
+        }
+    }
+    res.ok = true;
+    res.data = std::move(*parsed);
+    return res;
+}
+
+DustApiResult DustApiClient::upload_file(const std::filesystem::path& file_path,
+                                         const std::string& content_type,
+                                         UploadedFileInfo& out_info,
+                                         const std::string& conversation_id) const {
+    DustApiResult res;
+    out_info = UploadedFileInfo{};
+    std::error_code ec;
+    if (!std::filesystem::exists(file_path, ec) || !std::filesystem::is_regular_file(file_path, ec)) {
+        res.error = "File does not exist: " + file_path.string();
+        return res;
+    }
+    auto fsize = std::filesystem::file_size(file_path, ec);
+    if (ec || fsize > 16u * 1024u * 1024u) {
+        res.error = "File unreadable or exceeds 16 MB upload limit";
+        return res;
+    }
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs) {
+        res.error = "Failed to open file: " + file_path.string();
+        return res;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    std::string bytes = ss.str();
+
+    std::string fname = file_path.filename().string();
+    std::string mime = content_type.empty() ? detect_mime_type(file_path) : content_type;
+
+    Json payload = Json::object();
+    payload.set("contentType", mime);
+    payload.set("fileName", fname);
+    payload.set("fileSize", static_cast<int64_t>(bytes.size()));
+    payload.set("useCase", "conversation");
+    if (!conversation_id.empty()) {
+        Json meta = Json::object();
+        meta.set("conversationId", conversation_id);
+        payload.set("useCaseMetadata", std::move(meta));
+    }
+
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/files";
+    HttpResponse init_resp = execute_with_auth_retry("POST", path, payload.dump());
+    res.status_code = init_resp.status_code;
+    if (!init_resp.ok()) {
+        res.error = extract_api_error(init_resp);
+        return res;
+    }
+    auto parsed = Json::parse(init_resp.body);
+    if (!parsed || !parsed->is_object() || !parsed->get("file").is_object()) {
+        res.error = "Invalid JSON from /files upload init";
+        return res;
+    }
+    const Json& fobj = parsed->get("file");
+    out_info.sid = fobj.get("sId").as_string_or("");
+    out_info.upload_url = fobj.get("uploadUrl").as_string_or("");
+    out_info.filename = fname;
+    out_info.content_type = mime;
+    out_info.size = static_cast<int64_t>(bytes.size());
+    if (out_info.sid.empty() || out_info.upload_url.empty()) {
+        res.error = "Upload init response missing sId or uploadUrl";
+        return res;
+    }
+
+    std::string boundary;
+    std::string mp_body = build_multipart_file_body("file", fname, mime, bytes, boundary);
+    HttpRequest up_req;
+    up_req.method = "POST";
+    up_req.url = out_info.upload_url;
+    if (up_req.url.rfind("/", 0) == 0) {
+        up_req.url = snap.api_base_url() + up_req.url;
+    }
+    up_req.headers["Authorization"] = "Bearer " + config().access_token;
+    up_req.headers["Content-Type"] = "multipart/form-data; boundary=" + boundary;
+    up_req.body = std::move(mp_body);
+
+    HttpResponse up_resp = http_.request(up_req);
+    res.status_code = up_resp.status_code;
+    if (!up_resp.ok()) {
+        res.error = extract_api_error(up_resp);
+        return res;
+    }
+    res.ok = true;
+    res.data = std::move(*parsed);
+    return res;
+}
+
 McpRegistration DustApiClient::mcp_register(const std::string& server_name) const {
     McpRegistration reg;
+    AppConfig snap = config();
     Json payload = Json::object();
     payload.set("serverName", server_name);
-    std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) + "/mcp/register";
-    HttpResponse resp = http_.request(make_request("POST", path, payload.dump()));
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/mcp/register";
+    HttpResponse resp = execute_with_auth_retry("POST", path, payload.dump());
     reg.http_status = resp.status_code;
     if (!resp.ok()) {
         reg.error = extract_api_error(resp);
@@ -397,25 +1120,28 @@ McpRegistration DustApiClient::mcp_register(const std::string& server_name) cons
 
 DustApiResult DustApiClient::mcp_heartbeat(const std::string& server_id) const {
     DustApiResult res;
+    AppConfig snap = config();
     Json payload = Json::object();
     payload.set("serverId", server_id);
-    std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) + "/mcp/heartbeat";
-    HttpResponse resp = http_.request(make_request("POST", path, payload.dump()));
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/mcp/heartbeat";
+    HttpResponse resp = execute_with_auth_retry("POST", path, payload.dump());
     res.status_code = resp.status_code;
     if (!resp.ok()) {
         res.error = extract_api_error(resp);
         return res;
     }
     res.ok = true;
+    if (auto p = Json::parse(resp.body)) res.data = std::move(*p);
     return res;
 }
 
 DustApiResult DustApiClient::mcp_deregister(const std::string& server_id) const {
     DustApiResult res;
+    AppConfig snap = config();
     Json payload = Json::object();
     payload.set("serverId", server_id);
-    std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) + "/mcp/deregister";
-    HttpResponse resp = http_.request(make_request("POST", path, payload.dump()));
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/mcp/deregister";
+    HttpResponse resp = execute_with_auth_retry("POST", path, payload.dump());
     res.status_code = resp.status_code;
     if (!resp.ok()) {
         res.error = extract_api_error(resp);
@@ -427,11 +1153,12 @@ DustApiResult DustApiClient::mcp_deregister(const std::string& server_id) const 
 
 DustApiResult DustApiClient::mcp_submit_result(const std::string& server_id, const Json& rpc_result) const {
     DustApiResult res;
+    AppConfig snap = config();
     Json payload = Json::object();
     payload.set("serverId", server_id);
     payload.set("result", rpc_result);
-    std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) + "/mcp/results";
-    HttpResponse resp = http_.request(make_request("POST", path, payload.dump()));
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/mcp/results";
+    HttpResponse resp = execute_with_auth_retry("POST", path, payload.dump());
     res.status_code = resp.status_code;
     if (!resp.ok()) {
         res.error = extract_api_error(resp);
@@ -447,7 +1174,9 @@ DustApiResult DustApiClient::mcp_stream_requests(
     const std::function<bool(const std::string& event_id, const Json& payload)>& on_request,
     std::atomic<bool>* cancel_flag) const {
     DustApiResult res;
-    std::string path = "/api/v1/w/" + url_encode(config_.workspace_id) +
+    ensure_fresh_token();
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
                        "/mcp/requests?serverId=" + url_encode(server_id);
     if (!last_event_id.empty()) {
         path += "&lastEventId=" + url_encode(last_event_id);

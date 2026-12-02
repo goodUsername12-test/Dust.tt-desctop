@@ -1,5 +1,6 @@
 #include "dustcode/mcp_bridge.hpp"
 
+#include <algorithm>
 #include <chrono>
 
 namespace dustcode {
@@ -9,6 +10,11 @@ McpBridge::McpBridge(const DustApiClient& api, LocalToolExecutor& tools, LogCall
 
 McpBridge::~McpBridge() {
     stop();
+}
+
+void McpBridge::set_tool_activity_callback(ToolActivityCallback cb) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    tool_cb_ = std::move(cb);
 }
 
 void McpBridge::log(const std::string& msg) {
@@ -31,6 +37,7 @@ bool McpBridge::start(const std::string& server_name, int heartbeat_interval_sec
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        server_name_ = server_name;
         server_id_ = reg.server_id;
         last_event_id_.clear();
     }
@@ -65,7 +72,6 @@ std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
     std::string method = request.get("method").as_string_or("");
     if (method.empty()) return std::nullopt;
 
-    // Notifications (no id field) do not receive a JSON-RPC response.
     bool has_id = request.contains("id") && !request.get("id").is_null();
     if (!has_id) {
         return std::nullopt;
@@ -82,8 +88,8 @@ std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
         caps.set("tools", Json::object());
         result.set("capabilities", std::move(caps));
         Json server_info = Json::object();
-        server_info.set("name", "dustcode-local");
-        server_info.set("version", "1.0.0");
+        server_info.set("name", "dustcode-desktop");
+        server_info.set("version", "2.0.0");
         result.set("serverInfo", std::move(server_info));
         resp.set("result", std::move(result));
         return resp;
@@ -106,8 +112,16 @@ std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
         std::string tool_name = params.get("name").as_string_or("");
         const Json& args = params.get("arguments");
 
+        ToolActivityCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            cb = tool_cb_;
+        }
         log("[MCP] tool call: " + tool_name);
+        if (cb) cb("started", tool_name, args, nullptr);
+
         ToolExecutionResult exec = tools_.execute(tool_name, args, &stop_flag_);
+        if (cb) cb("done", tool_name, args, &exec);
 
         Json content_arr = Json::array();
         Json text_block = Json::object();
@@ -140,8 +154,21 @@ void McpBridge::heartbeat_loop(int interval_sec) {
         std::string sid = server_id();
         if (sid.empty()) break;
         DustApiResult hb = api_.mcp_heartbeat(sid);
-        if (!hb.ok) {
-            log("[MCP] heartbeat warning: " + hb.error);
+        bool hb_failed = !hb.ok || (hb.data.is_object() && hb.data.contains("success") && !hb.data.get("success").as_bool(true));
+        if (hb_failed) {
+            log("[MCP] heartbeat warning: " + hb.error + "; attempting re-registration");
+            std::string sname;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                sname = server_name_.empty() ? "dustcode-desktop" : server_name_;
+            }
+            McpRegistration re_reg = api_.mcp_register(sname);
+            if (re_reg.ok()) {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                server_id_ = re_reg.server_id;
+                last_event_id_.clear();
+                log("[MCP] re-registered with serverId=" + re_reg.server_id);
+            }
         }
     }
 }
@@ -167,7 +194,6 @@ void McpBridge::sse_loop() {
                     std::lock_guard<std::mutex> lock(state_mutex_);
                     last_event_id_ = event_id;
                 }
-                // Dust wraps MCP JSON-RPC either directly in `data` or under `data.request`
                 const Json& rpc = (payload.is_object() && payload.contains("request") && payload.get("request").is_object())
                                       ? payload.get("request")
                                       : payload;

@@ -1,0 +1,1315 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Threading;
+using DustCode.Desktop.Models;
+using DustCode.Desktop.Native;
+
+namespace DustCode.Desktop.ViewModels;
+
+public sealed class MainViewModel : ObservableObject, IDisposable
+{
+    private readonly NativeBridge _bridge;
+    private readonly Dispatcher _dispatcher;
+
+    private bool _isAuthenticated;
+    private bool _isStreaming;
+    private bool _isMcpActive;
+    private bool _isWorkbenchVisible = true;
+    private bool _showThoughtsByDefault = true;
+    private bool _allowOutsideWorkspace;
+    private bool _isTerminalRunning;
+    private bool _editorDirty;
+    private bool _suppressSelectionSideEffects;
+
+    private string _authModeLabel = "Not signed in";
+    private string _userDisplayName = "Not signed in";
+    private string _userEmail = "";
+    private string _regionLabel = "US (dust.tt)";
+    private string _apiBaseUrl = "https://dust.tt";
+    private string _mcpStatusText = "Local Bridge: Idle";
+    private string _statusBarText = "Ready";
+    private string _activeConversationId = "";
+    private string _activeConversationTitle = "New conversation";
+    private string _promptText = "";
+    private string _projectRoot = "";
+    private string _fileFilterText = "";
+    private string _conversationFilterText = "";
+    private string _approvalMode = "suggest";
+    private string _selectedFilePath = "";
+    private string _editorContent = "";
+    private string _terminalCommand = "";
+    private string _terminalOutput = "";
+    private string _logsText = "";
+    private string _customModelProvider = "";
+    private string _customModelId = "";
+
+    private WorkspaceItem? _selectedWorkspace;
+    private AgentItem? _selectedAgent;
+    private ModelOption? _selectedModel;
+    private ReasoningEffortOption? _selectedReasoningEffort;
+    private SpaceItem? _selectedSpace;
+    private ConversationItem? _selectedConversation;
+    private DiffRecord? _selectedDiff;
+    private ChatMessageItem? _activeAssistantMsg;
+
+    private readonly List<ProjectFileItem> _allProjectFiles = new();
+    private readonly List<ConversationItem> _allConversations = new();
+
+    public event Action? MessagesUpdated;
+
+    public NativeBridge Bridge => _bridge;
+
+    public ObservableCollection<WorkspaceItem> Workspaces { get; } = new();
+    public ObservableCollection<AgentItem> Agents { get; } = new();
+    public ObservableCollection<ModelOption> Models { get; } = new();
+    public ObservableCollection<ReasoningEffortOption> ReasoningEfforts { get; } = new();
+    public ObservableCollection<SpaceItem> Spaces { get; } = new();
+    public ObservableCollection<ConversationItem> Conversations { get; } = new();
+    public ObservableCollection<WorkspaceToolItem> WorkspaceTools { get; } = new();
+    public ObservableCollection<ProjectFileItem> ProjectFiles { get; } = new();
+    public ObservableCollection<ChatMessageItem> Messages { get; } = new();
+    public ObservableCollection<AttachmentItem> PendingAttachments { get; } = new();
+    public ObservableCollection<DiffRecord> SessionDiffs { get; } = new();
+    public ObservableCollection<PendingApprovalItem> PendingApprovals { get; } = new();
+    public ObservableCollection<PendingQuestionItem> PendingQuestions { get; } = new();
+    public ObservableCollection<PersonalAuthPromptItem> PendingPersonalAuths { get; } = new();
+
+    public List<string> ApprovalModes { get; } = new() { "suggest", "auto-edit", "full-auto" };
+
+    public bool IsAuthenticated { get => _isAuthenticated; set => SetProperty(ref _isAuthenticated, value); }
+    public bool IsStreaming { get => _isStreaming; set => SetProperty(ref _isStreaming, value); }
+    public bool IsMcpActive { get => _isMcpActive; set => SetProperty(ref _isMcpActive, value); }
+    public bool IsWorkbenchVisible { get => _isWorkbenchVisible; set => SetProperty(ref _isWorkbenchVisible, value); }
+    public bool ShowThoughtsByDefault { get => _showThoughtsByDefault; set => SetProperty(ref _showThoughtsByDefault, value); }
+    public bool AllowOutsideWorkspace { get => _allowOutsideWorkspace; set => SetProperty(ref _allowOutsideWorkspace, value); }
+    public bool IsTerminalRunning { get => _isTerminalRunning; set => SetProperty(ref _isTerminalRunning, value); }
+    public bool EditorDirty { get => _editorDirty; set => SetProperty(ref _editorDirty, value); }
+
+    public string AuthModeLabel { get => _authModeLabel; set => SetProperty(ref _authModeLabel, value); }
+    public string UserDisplayName { get => _userDisplayName; set => SetProperty(ref _userDisplayName, value); }
+    public string UserEmail { get => _userEmail; set => SetProperty(ref _userEmail, value); }
+    public string RegionLabel { get => _regionLabel; set => SetProperty(ref _regionLabel, value); }
+    public string ApiBaseUrl { get => _apiBaseUrl; set => SetProperty(ref _apiBaseUrl, value); }
+    public string McpStatusText { get => _mcpStatusText; set => SetProperty(ref _mcpStatusText, value); }
+    public string StatusBarText { get => _statusBarText; set => SetProperty(ref _statusBarText, value); }
+    public string ActiveConversationId { get => _activeConversationId; set => SetProperty(ref _activeConversationId, value); }
+    public string ActiveConversationTitle { get => _activeConversationTitle; set => SetProperty(ref _activeConversationTitle, value); }
+    public string PromptText { get => _promptText; set => SetProperty(ref _promptText, value); }
+    public string ProjectRoot { get => _projectRoot; set => SetProperty(ref _projectRoot, value); }
+    public string SelectedFilePath { get => _selectedFilePath; set => SetProperty(ref _selectedFilePath, value); }
+    public string TerminalCommand { get => _terminalCommand; set => SetProperty(ref _terminalCommand, value); }
+    public string TerminalOutput { get => _terminalOutput; set => SetProperty(ref _terminalOutput, value); }
+    public string LogsText { get => _logsText; set => SetProperty(ref _logsText, value); }
+    public string CustomModelProvider { get => _customModelProvider; set => SetProperty(ref _customModelProvider, value); }
+    public string CustomModelId { get => _customModelId; set => SetProperty(ref _customModelId, value); }
+
+    public string EditorContent
+    {
+        get => _editorContent;
+        set
+        {
+            if (SetProperty(ref _editorContent, value) && !string.IsNullOrEmpty(_selectedFilePath))
+            {
+                EditorDirty = true;
+            }
+        }
+    }
+
+    public string FileFilterText
+    {
+        get => _fileFilterText;
+        set
+        {
+            if (SetProperty(ref _fileFilterText, value))
+            {
+                ApplyFileFilter();
+            }
+        }
+    }
+
+    public string ConversationFilterText
+    {
+        get => _conversationFilterText;
+        set
+        {
+            if (SetProperty(ref _conversationFilterText, value))
+            {
+                ApplyConversationFilter();
+            }
+        }
+    }
+
+    public string ApprovalMode
+    {
+        get => _approvalMode;
+        set
+        {
+            if (SetProperty(ref _approvalMode, value) && !_suppressSelectionSideEffects)
+            {
+                _ = _bridge.CallAsync(new { cmd = "set_approval_mode", mode = value });
+                AppendLog($"Approval mode changed to: {value}");
+            }
+        }
+    }
+
+    public WorkspaceItem? SelectedWorkspace
+    {
+        get => _selectedWorkspace;
+        set
+        {
+            if (SetProperty(ref _selectedWorkspace, value) && !_suppressSelectionSideEffects && value != null)
+            {
+                _ = SwitchWorkspaceAsync(value);
+            }
+        }
+    }
+
+    public AgentItem? SelectedAgent
+    {
+        get => _selectedAgent;
+        set
+        {
+            if (SetProperty(ref _selectedAgent, value) && !_suppressSelectionSideEffects && value != null)
+            {
+                _ = SyncSessionToNativeAsync();
+            }
+        }
+    }
+
+    public ModelOption? SelectedModel
+    {
+        get => _selectedModel;
+        set
+        {
+            if (SetProperty(ref _selectedModel, value) && !_suppressSelectionSideEffects && value != null)
+            {
+                _ = SyncSessionToNativeAsync();
+            }
+        }
+    }
+
+    public ReasoningEffortOption? SelectedReasoningEffort
+    {
+        get => _selectedReasoningEffort;
+        set
+        {
+            if (SetProperty(ref _selectedReasoningEffort, value) && !_suppressSelectionSideEffects && value != null)
+            {
+                _ = SyncSessionToNativeAsync();
+            }
+        }
+    }
+
+    public SpaceItem? SelectedSpace
+    {
+        get => _selectedSpace;
+        set
+        {
+            if (SetProperty(ref _selectedSpace, value) && !_suppressSelectionSideEffects)
+            {
+                _ = SyncSessionToNativeAsync();
+            }
+        }
+    }
+
+    public ConversationItem? SelectedConversation
+    {
+        get => _selectedConversation;
+        set => SetProperty(ref _selectedConversation, value);
+    }
+
+    public DiffRecord? SelectedDiff
+    {
+        get => _selectedDiff;
+        set => SetProperty(ref _selectedDiff, value);
+    }
+
+    public MainViewModel(NativeBridge bridge, Dispatcher dispatcher)
+    {
+        _bridge = bridge;
+        _dispatcher = dispatcher;
+
+        foreach (var m in DustModelCatalog.CreateDefaultModels()) Models.Add(m);
+        foreach (var e in DustModelCatalog.CreateReasoningEfforts()) ReasoningEfforts.Add(e);
+        _selectedModel = Models.FirstOrDefault();
+        _selectedReasoningEffort = ReasoningEfforts.FirstOrDefault();
+
+        Spaces.Add(new SpaceItem { SId = "", Name = "General (No Pod)", Kind = "none" });
+        _selectedSpace = Spaces[0];
+
+        _bridge.NativeEventReceived += OnNativeEvent;
+    }
+
+    public async Task InitializeAsync()
+    {
+        AppendLog($"DustCode Desktop 2.0.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
+        await RefreshFromConfigAsync();
+        await RefreshProjectTreeAsync();
+    }
+
+    public async Task RefreshFromConfigAsync()
+    {
+        JsonElement cfg = await _bridge.CallAsync(new { cmd = "get_config" });
+        _suppressSelectionSideEffects = true;
+        try
+        {
+            IsAuthenticated = GetBool(cfg, "hasCredentials");
+            string authMode = GetStr(cfg, "authMode", "api_key");
+            AuthModeLabel = IsAuthenticated
+                ? (authMode == "oauth" ? "Dust.tt Account (OAuth)" : "Workspace API Key")
+                : "Not signed in";
+
+            string fullName = GetStr(cfg, "userFullName");
+            string uname = GetStr(cfg, "username");
+            UserDisplayName = IsAuthenticated
+                ? (!string.IsNullOrEmpty(fullName) ? fullName : (!string.IsNullOrEmpty(uname) ? uname : "Connected User"))
+                : "Not signed in";
+            UserEmail = GetStr(cfg, "userEmail");
+            ApiBaseUrl = GetStr(cfg, "apiBaseUrl", "https://dust.tt");
+            string region = GetStr(cfg, "region", "us");
+            RegionLabel = region.StartsWith("eu", StringComparison.OrdinalIgnoreCase) ? "EU (eu.dust.tt)" : "US (dust.tt)";
+            ProjectRoot = GetStr(cfg, "workdir");
+            ApprovalMode = GetStr(cfg, "approvalMode", "suggest");
+            AllowOutsideWorkspace = GetBool(cfg, "allowOutsideWorkspace");
+
+            string wsId = GetStr(cfg, "workspaceId");
+            string wsName = GetStr(cfg, "workspaceName");
+            if (!string.IsNullOrEmpty(wsId) && Workspaces.All(w => w.SId != wsId))
+            {
+                Workspaces.Add(new WorkspaceItem { SId = wsId, Name = string.IsNullOrEmpty(wsName) ? wsId : wsName });
+            }
+            SelectedWorkspace = Workspaces.FirstOrDefault(w => w.SId == wsId) ?? Workspaces.FirstOrDefault();
+
+            string defProv = GetStr(cfg, "defaultModelProvider");
+            string defModel = GetStr(cfg, "defaultModelId");
+            string defEffort = GetStr(cfg, "defaultReasoningEffort");
+            var matchedModel = Models.FirstOrDefault(m =>
+                string.Equals(m.ProviderId, defProv, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(m.ModelId, defModel, StringComparison.OrdinalIgnoreCase));
+            SelectedModel = matchedModel ?? Models.FirstOrDefault();
+            SelectedReasoningEffort = ReasoningEfforts.FirstOrDefault(e => e.Value == defEffort) ?? ReasoningEfforts.FirstOrDefault();
+        }
+        finally
+        {
+            _suppressSelectionSideEffects = false;
+        }
+
+        if (IsAuthenticated)
+        {
+            StatusBarText = "Connecting to Dust.tt workspace...";
+            await LoadWorkspaceDataAsync();
+        }
+        else
+        {
+            StatusBarText = "Sign in with your Dust.tt account or API key to begin.";
+        }
+    }
+
+    public async Task LoadWorkspaceDataAsync()
+    {
+        JsonElement cfg = await _bridge.CallAsync(new { cmd = "get_config" });
+        string authMode = GetStr(cfg, "authMode", "api_key");
+        string activeWsId = GetStr(cfg, "workspaceId");
+        string defAgentId = GetStr(cfg, "defaultAgentId", "dust");
+
+        // 1. If OAuth, fetch /api/v1/me to load real user profile & all workspaces
+        if (authMode == "oauth")
+        {
+            JsonElement me = await _bridge.CallAsync(new { cmd = "fetch_me" });
+            if (GetBool(me, "ok"))
+            {
+                _suppressSelectionSideEffects = true;
+                try
+                {
+                    if (me.TryGetProperty("user", out var u))
+                    {
+                        string fn = GetStr(u, "fullName");
+                        if (!string.IsNullOrEmpty(fn)) UserDisplayName = fn;
+                        UserEmail = GetStr(u, "email");
+                    }
+                    if (me.TryGetProperty("workspaces", out var wsArr) && wsArr.ValueKind == JsonValueKind.Array)
+                    {
+                        Workspaces.Clear();
+                        foreach (var w in wsArr.EnumerateArray())
+                        {
+                            Workspaces.Add(new WorkspaceItem
+                            {
+                                SId = GetStr(w, "sId"),
+                                Name = GetStr(w, "name"),
+                                Role = GetStr(w, "role"),
+                            });
+                        }
+                        cfg = await _bridge.CallAsync(new { cmd = "get_config" });
+                        activeWsId = GetStr(cfg, "workspaceId");
+                        SelectedWorkspace = Workspaces.FirstOrDefault(w => w.SId == activeWsId) ?? Workspaces.FirstOrDefault();
+                    }
+                }
+                finally
+                {
+                    _suppressSelectionSideEffects = false;
+                }
+            }
+            else
+            {
+                AppendLog("Warning: /api/v1/me returned: " + GetStr(me, "error"));
+            }
+        }
+
+        // 2. Start Native Client-Side MCP Bridge (OAuth) or Autonomous Local Tool Bridge (API key)
+        JsonElement mcp = await _bridge.CallAsync(new { cmd = "start_mcp_bridge" });
+        IsMcpActive = GetBool(mcp, "active");
+        string mcpNote = GetStr(mcp, "note");
+        McpStatusText = IsMcpActive
+            ? $"Native MCP Connected ({GetStr(mcp, "serverId")})"
+            : "Local Tool Bridge (Fallback)";
+        AppendLog(mcpNote);
+
+        // 3. Load Agents, Spaces/Pods, Workspace Connected Tools, and Recent Conversations in parallel
+        var agentsTask = _bridge.CallAsync(new { cmd = "list_agents" });
+        var spacesTask = _bridge.CallAsync(new { cmd = "list_spaces" });
+        var toolsTask = _bridge.CallAsync(new { cmd = "list_workspace_tools" });
+        var convsTask = _bridge.CallAsync(new { cmd = "list_conversations" });
+        await Task.WhenAll(agentsTask, spacesTask, toolsTask, convsTask);
+
+        // Populate Agents + dynamically discover any extra agent models
+        JsonElement agentsRes = agentsTask.Result;
+        if (GetBool(agentsRes, "ok") && agentsRes.TryGetProperty("agents", out var aArr))
+        {
+            _suppressSelectionSideEffects = true;
+            try
+            {
+                Agents.Clear();
+                foreach (var a in aArr.EnumerateArray())
+                {
+                    var item = new AgentItem
+                    {
+                        SId = GetStr(a, "sId"),
+                        Name = GetStr(a, "name"),
+                        Description = GetStr(a, "description"),
+                        Scope = GetStr(a, "scope"),
+                        ProviderId = GetStr(a, "providerId"),
+                        ModelId = GetStr(a, "modelId"),
+                        UserFavorite = GetBool(a, "userFavorite"),
+                    };
+                    Agents.Add(item);
+
+                    if (!string.IsNullOrEmpty(item.ProviderId) && !string.IsNullOrEmpty(item.ModelId) &&
+                        Models.All(m => !(m.ProviderId == item.ProviderId && m.ModelId == item.ModelId)))
+                    {
+                        Models.Add(new ModelOption
+                        {
+                            ProviderId = item.ProviderId,
+                            ModelId = item.ModelId,
+                            DisplayName = item.ModelId,
+                            Group = item.ProviderId,
+                            SupportsReasoningEffort = true,
+                        });
+                    }
+                }
+                SelectedAgent = Agents.FirstOrDefault(x => x.SId == defAgentId)
+                    ?? Agents.FirstOrDefault(x => x.SId == "dust")
+                    ?? Agents.FirstOrDefault();
+            }
+            finally
+            {
+                _suppressSelectionSideEffects = false;
+            }
+            AppendLog($"Loaded {Agents.Count} active workspace agents.");
+        }
+        else
+        {
+            AppendLog("Failed to load agents: " + GetStr(agentsRes, "error"));
+        }
+
+        // Populate Spaces & Pods
+        JsonElement spacesRes = spacesTask.Result;
+        if (GetBool(spacesRes, "ok") && spacesRes.TryGetProperty("spaces", out var sArr))
+        {
+            _suppressSelectionSideEffects = true;
+            try
+            {
+                string prevSpaceId = SelectedSpace?.SId ?? "";
+                Spaces.Clear();
+                Spaces.Add(new SpaceItem { SId = "", Name = "General (No Pod)", Kind = "none" });
+                foreach (var s in sArr.EnumerateArray())
+                {
+                    string kind = GetStr(s, "kind");
+                    if (kind == "project" || kind == "regular" || kind == "global")
+                    {
+                        Spaces.Add(new SpaceItem
+                        {
+                            SId = GetStr(s, "sId"),
+                            Name = GetStr(s, "name"),
+                            Kind = kind,
+                            IsRestricted = GetBool(s, "isRestricted"),
+                        });
+                    }
+                }
+                SelectedSpace = Spaces.FirstOrDefault(x => x.SId == prevSpaceId) ?? Spaces[0];
+            }
+            finally
+            {
+                _suppressSelectionSideEffects = false;
+            }
+        }
+
+        // Populate Workspace Connected Tools (MCP Server Views)
+        JsonElement toolsRes = toolsTask.Result;
+        WorkspaceTools.Clear();
+        WorkspaceTools.Add(new WorkspaceToolItem
+        {
+            SId = "local_coding",
+            Name = "DustCode Local Coding Tools",
+            ServerType = IsMcpActive ? "client-mcp" : "local-bridge",
+            Description = "read_file, write_file, edit_file, delete_file, list_dir, glob_files, grep_search, run_command",
+            ToolCount = 8,
+        });
+        if (GetBool(toolsRes, "ok") && toolsRes.TryGetProperty("tools", out var tArr))
+        {
+            foreach (var t in tArr.EnumerateArray())
+            {
+                int count = t.TryGetProperty("tools", out var sub) && sub.ValueKind == JsonValueKind.Array
+                    ? sub.GetArrayLength()
+                    : 0;
+                WorkspaceTools.Add(new WorkspaceToolItem
+                {
+                    SId = GetStr(t, "sId"),
+                    Name = GetStr(t, "name"),
+                    ServerType = GetStr(t, "serverType", "workspace"),
+                    Description = GetStr(t, "description"),
+                    ToolCount = count,
+                });
+            }
+            AppendLog($"Discovered {WorkspaceTools.Count - 1} connected Dust workspace tool servers.");
+        }
+
+        // Populate Recent Conversations
+        JsonElement convsRes = convsTask.Result;
+        if (GetBool(convsRes, "ok") && convsRes.TryGetProperty("conversations", out var cArr))
+        {
+            _allConversations.Clear();
+            foreach (var c in cArr.EnumerateArray())
+            {
+                _allConversations.Add(new ConversationItem
+                {
+                    SId = GetStr(c, "sId"),
+                    Title = GetStr(c, "title", "Untitled conversation"),
+                    SpaceId = GetStr(c, "spaceId"),
+                    Updated = GetLong(c, "updated"),
+                });
+            }
+            ApplyConversationFilter();
+        }
+
+        await SyncSessionToNativeAsync();
+        StatusBarText = $"Connected to {SelectedWorkspace?.Name ?? activeWsId} ({Agents.Count} agents, {WorkspaceTools.Count} tool servers)";
+    }
+
+    private async Task SwitchWorkspaceAsync(WorkspaceItem ws)
+    {
+        StatusBarText = $"Switching workspace to {ws.Name}...";
+        await _bridge.CallAsync(new { cmd = "select_workspace", workspaceId = ws.SId, workspaceName = ws.Name });
+        StartNewConversation();
+        await LoadWorkspaceDataAsync();
+    }
+
+    public async Task SyncSessionToNativeAsync()
+    {
+        string prov = SelectedModel?.ProviderId ?? "";
+        string mid = SelectedModel?.ModelId ?? "";
+        if (!string.IsNullOrWhiteSpace(CustomModelProvider) && !string.IsNullOrWhiteSpace(CustomModelId))
+        {
+            prov = CustomModelProvider.Trim();
+            mid = CustomModelId.Trim();
+        }
+
+        string spaceId = (SelectedSpace != null && SelectedSpace.Kind == "project") ? SelectedSpace.SId : "";
+
+        await _bridge.CallAsync(new
+        {
+            cmd = "set_session",
+            agentSid = SelectedAgent?.SId ?? "dust",
+            agentName = SelectedAgent?.Name ?? "Dust",
+            modelProvider = prov,
+            modelId = mid,
+            reasoningEffort = SelectedReasoningEffort?.Value ?? "",
+            spaceId,
+        });
+    }
+
+    public void StartNewConversation()
+    {
+        _ = _bridge.CallAsync(new { cmd = "reset_conversation" });
+        ActiveConversationId = "";
+        ActiveConversationTitle = "New conversation";
+        SelectedConversation = null;
+        Messages.Clear();
+        PendingApprovals.Clear();
+        PendingQuestions.Clear();
+        PendingPersonalAuths.Clear();
+        StatusBarText = "Started new conversation.";
+    }
+
+    public async Task LoadConversationAsync(ConversationItem conv)
+    {
+        if (IsStreaming) return;
+        StatusBarText = $"Loading conversation '{conv.Title}'...";
+        JsonElement res = await _bridge.CallAsync(new { cmd = "get_conversation", conversationId = conv.SId });
+        if (!GetBool(res, "ok"))
+        {
+            StatusBarText = "Failed to load conversation: " + GetStr(res, "error");
+            return;
+        }
+
+        ActiveConversationId = conv.SId;
+        ActiveConversationTitle = GetStr(res, "title", conv.Title);
+        Messages.Clear();
+        PendingApprovals.Clear();
+        PendingQuestions.Clear();
+        PendingPersonalAuths.Clear();
+
+        if (res.TryGetProperty("messages", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var m in arr.EnumerateArray())
+            {
+                string mtype = GetStr(m, "type");
+                var msgItem = new ChatMessageItem
+                {
+                    MessageId = GetStr(m, "sId"),
+                    Role = mtype == "user_message" ? "user" : (mtype == "agent_message" ? "assistant" : "system"),
+                    Author = GetStr(m, "authorName", mtype == "user_message" ? "You" : "Dust"),
+                    Content = GetStr(m, "content"),
+                    IsStreaming = false,
+                };
+                if (m.TryGetProperty("tools", out var tArr) && tArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var t in tArr.EnumerateArray())
+                    {
+                        msgItem.ToolActivities.Add(new ToolActivityItem
+                        {
+                            Kind = "Dust Tool",
+                            ToolName = t.GetString() ?? "tool",
+                            Status = "completed",
+                        });
+                    }
+                    msgItem.NotifyToolsChanged();
+                }
+                Messages.Add(msgItem);
+            }
+        }
+        StatusBarText = $"Resumed conversation: {ActiveConversationTitle}";
+        MessagesUpdated?.Invoke();
+    }
+
+    public async Task SendPromptAsync()
+    {
+        string text = PromptText.Trim();
+        if (string.IsNullOrEmpty(text) || IsStreaming) return;
+
+        if (!IsAuthenticated)
+        {
+            Messages.Add(new ChatMessageItem
+            {
+                Role = "system",
+                Author = "DustCode",
+                Content = "Please sign in with your Dust.tt account (or enter a Workspace API key) first.",
+                IsError = true,
+            });
+            return;
+        }
+
+        // Handle built-in Claude Code / Dust slash commands
+        if (text.StartsWith('/'))
+        {
+            PromptText = "";
+            if (await TryHandleSlashCommandAsync(text)) return;
+        }
+
+        PromptText = "";
+        await SyncSessionToNativeAsync();
+
+        string modelBadge = SelectedModel != null && !SelectedModel.IsAgentDefault
+            ? SelectedModel.DisplayName
+            : (string.IsNullOrEmpty(SelectedAgent?.ModelId) ? "Agent Default" : SelectedAgent!.ModelId);
+        if (!string.IsNullOrWhiteSpace(CustomModelId))
+        {
+            modelBadge = $"{CustomModelProvider}/{CustomModelId}";
+        }
+        if (!string.IsNullOrEmpty(SelectedReasoningEffort?.Value))
+        {
+            modelBadge += $" ({SelectedReasoningEffort.Value})";
+        }
+
+        string displayUser = text;
+        if (PendingAttachments.Count > 0)
+        {
+            displayUser += "\n\nAttached: " + string.Join(", ", PendingAttachments.Select(a => a.Filename));
+        }
+
+        Messages.Add(new ChatMessageItem
+        {
+            Role = "user",
+            Author = UserDisplayName == "Not signed in" ? "You" : UserDisplayName,
+            Content = displayUser,
+        });
+
+        _activeAssistantMsg = new ChatMessageItem
+        {
+            Role = "assistant",
+            Author = SelectedAgent?.Name ?? "Dust",
+            ModelBadge = modelBadge,
+            IsStreaming = true,
+            ShowThoughts = ShowThoughtsByDefault,
+            StatusText = "Sending to Dust.tt...",
+        };
+        Messages.Add(_activeAssistantMsg);
+        MessagesUpdated?.Invoke();
+
+        var attPayload = PendingAttachments.Select(a => new
+        {
+            sId = a.SId,
+            filename = a.Filename,
+            contentType = a.ContentType,
+        }).ToArray();
+        PendingAttachments.Clear();
+
+        IsStreaming = true;
+        StatusBarText = $"Streaming from @{SelectedAgent?.Name ?? "Dust"} ({modelBadge})...";
+
+        JsonElement resp = await _bridge.CallAsync(new
+        {
+            cmd = "send_turn_async",
+            message = text,
+            attachments = attPayload,
+        });
+
+        if (!GetBool(resp, "ok"))
+        {
+            IsStreaming = false;
+            if (_activeAssistantMsg != null)
+            {
+                _activeAssistantMsg.IsStreaming = false;
+                _activeAssistantMsg.IsError = true;
+                _activeAssistantMsg.StatusText = "";
+                _activeAssistantMsg.Content = "Error: " + GetStr(resp, "error");
+            }
+            StatusBarText = "Failed to send message.";
+        }
+    }
+
+    private async Task<bool> TryHandleSlashCommandAsync(string input)
+    {
+        string[] parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        string cmd = parts[0].ToLowerInvariant();
+        string arg = parts.Length > 1 ? parts[1].Trim() : "";
+
+        switch (cmd)
+        {
+            case "/new":
+            case "/clear":
+                StartNewConversation();
+                return true;
+            case "/suggest":
+                ApprovalMode = "suggest";
+                AddSystemNotice("Approval mode set to Suggest (asks before edits & commands).");
+                return true;
+            case "/edit":
+            case "/auto-edit":
+                ApprovalMode = "auto-edit";
+                AddSystemNotice("Approval mode set to Auto-Edit (auto-allows workspace edits; asks before deletes & commands).");
+                return true;
+            case "/auto":
+            case "/full-auto":
+                ApprovalMode = "full-auto";
+                AddSystemNotice("Approval mode set to Full-Auto (autonomous Claude Code/Codex loop inside workspace).");
+                return true;
+            case "/sandbox":
+                bool allowOutside = arg.Equals("off", StringComparison.OrdinalIgnoreCase);
+                await ToggleAllowOutsideAsync(allowOutside);
+                AddSystemNotice(allowOutside ? "Workspace sandbox OFF (paths outside project allowed)." : "Workspace sandbox ON (restricted to project root).");
+                return true;
+            case "/refresh":
+                await LoadWorkspaceDataAsync();
+                await RefreshProjectTreeAsync();
+                AddSystemNotice("Refreshed workspace agents, spaces, tools, conversations, and project files.");
+                return true;
+            case "/status":
+                AddSystemNotice($"Workspace: {SelectedWorkspace?.Name ?? "none"} | Auth: {AuthModeLabel} | Agent: @{SelectedAgent?.Name ?? "Dust"} | Model: {SelectedModel?.DisplayName ?? "Default"} | {McpStatusText} | Folder: {ProjectRoot}");
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public void AddSystemNotice(string text)
+    {
+        Messages.Add(new ChatMessageItem
+        {
+            Role = "system",
+            Author = "DustCode",
+            Content = text,
+        });
+        MessagesUpdated?.Invoke();
+    }
+
+    public async Task CancelTurnAsync()
+    {
+        if (!IsStreaming) return;
+        StatusBarText = "Cancelling...";
+        await _bridge.CallAsync(new { cmd = "cancel_turn" });
+    }
+
+    public async Task RespondApprovalAsync(PendingApprovalItem item, string decision)
+    {
+        PendingApprovals.Remove(item);
+        if (item.IsServerAction)
+        {
+            await _bridge.CallAsync(new
+            {
+                cmd = "respond_server_approval",
+                requestId = item.RequestId,
+                decision,
+            });
+        }
+        else
+        {
+            await _bridge.CallAsync(new
+            {
+                cmd = "respond_local_approval",
+                requestId = item.RequestId,
+                decision,
+            });
+        }
+    }
+
+    public async Task SubmitQuestionAnswerAsync(PendingQuestionItem item, bool cancelled)
+    {
+        PendingQuestions.Remove(item);
+        int[] selected = item.Options.Where(o => o.IsSelected).Select(o => o.Index).ToArray();
+        await _bridge.CallAsync(new
+        {
+            cmd = "respond_user_question",
+            requestId = item.RequestId,
+            selectedOptions = selected,
+            customResponse = item.CustomResponse,
+            cancelled,
+        });
+    }
+
+    public async Task RetryBlockedMessageAsync(PersonalAuthPromptItem item)
+    {
+        PendingPersonalAuths.Remove(item);
+        if (string.IsNullOrEmpty(ActiveConversationId) || string.IsNullOrEmpty(item.MessageId)) return;
+        JsonElement r = await _bridge.CallAsync(new
+        {
+            cmd = "retry_message",
+            conversationId = ActiveConversationId,
+            messageId = item.MessageId,
+            blockedOnly = true,
+        });
+        AppendLog(GetBool(r, "ok") ? "Retried blocked message after personal tool authorization." : "Retry error: " + GetStr(r, "error"));
+    }
+
+    public async Task SetProjectFolderAsync(string folderPath)
+    {
+        JsonElement r = await _bridge.CallAsync(new { cmd = "set_workdir", path = folderPath });
+        if (GetBool(r, "ok"))
+        {
+            ProjectRoot = GetStr(r, "workdir", folderPath);
+            SelectedFilePath = "";
+            EditorContent = "";
+            EditorDirty = false;
+            await RefreshProjectTreeAsync();
+            AppendLog("Project folder switched to: " + ProjectRoot);
+            StatusBarText = "Project folder: " + ProjectRoot;
+        }
+        else
+        {
+            StatusBarText = "Cannot open folder: " + GetStr(r, "error");
+        }
+    }
+
+    public async Task ToggleAllowOutsideAsync(bool allow)
+    {
+        AllowOutsideWorkspace = allow;
+        await _bridge.CallAsync(new { cmd = "set_allow_outside", allow });
+    }
+
+    public async Task RefreshProjectTreeAsync()
+    {
+        JsonElement res = await _bridge.CallAsync(new { cmd = "local_list_tree", maxEntries = 800 });
+        if (!GetBool(res, "ok")) return;
+        ProjectRoot = GetStr(res, "root", ProjectRoot);
+        _allProjectFiles.Clear();
+        if (res.TryGetProperty("entries", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var e in arr.EnumerateArray())
+            {
+                _allProjectFiles.Add(new ProjectFileItem
+                {
+                    RelativePath = GetStr(e, "path"),
+                    IsDir = GetBool(e, "isDir"),
+                    Size = GetLong(e, "size"),
+                });
+            }
+        }
+        ApplyFileFilter();
+    }
+
+    private void ApplyFileFilter()
+    {
+        ProjectFiles.Clear();
+        string q = _fileFilterText.Trim();
+        foreach (var item in _allProjectFiles)
+        {
+            if (string.IsNullOrEmpty(q) || item.RelativePath.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                ProjectFiles.Add(item);
+            }
+        }
+    }
+
+    private void ApplyConversationFilter()
+    {
+        Conversations.Clear();
+        string q = _conversationFilterText.Trim();
+        foreach (var item in _allConversations)
+        {
+            if (string.IsNullOrEmpty(q) || item.Title.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                Conversations.Add(item);
+            }
+        }
+    }
+
+    public async Task OpenProjectFileAsync(string relativePath)
+    {
+        JsonElement res = await _bridge.CallAsync(new { cmd = "local_read_file", path = relativePath });
+        if (!GetBool(res, "ok"))
+        {
+            StatusBarText = "Cannot open file: " + GetStr(res, "error");
+            return;
+        }
+        SelectedFilePath = relativePath;
+        _editorContent = GetStr(res, "content");
+        RaisePropertyChanged(nameof(EditorContent));
+        EditorDirty = false;
+        IsWorkbenchVisible = true;
+        StatusBarText = $"Opened {relativePath}";
+    }
+
+    public async Task SaveEditorFileAsync()
+    {
+        if (string.IsNullOrEmpty(SelectedFilePath)) return;
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "local_write_file",
+            path = SelectedFilePath,
+            content = EditorContent,
+        });
+        if (!GetBool(res, "ok"))
+        {
+            StatusBarText = "Save failed: " + GetStr(res, "error");
+            return;
+        }
+        EditorDirty = false;
+        string diff = GetStr(res, "diff");
+        if (!string.IsNullOrWhiteSpace(diff))
+        {
+            var rec = new DiffRecord { Source = $"Editor: {SelectedFilePath}", DiffText = diff };
+            SessionDiffs.Insert(0, rec);
+            SelectedDiff = rec;
+        }
+        StatusBarText = $"Saved {SelectedFilePath}";
+    }
+
+    public async Task AttachLocalFileAsync(string fullPath)
+    {
+        if (!IsAuthenticated)
+        {
+            StatusBarText = "Sign in first to upload attachments to Dust.tt.";
+            return;
+        }
+        StatusBarText = $"Uploading {Path.GetFileName(fullPath)} to Dust.tt...";
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "upload_file",
+            path = fullPath,
+            conversationId = ActiveConversationId,
+        });
+        if (!GetBool(res, "ok") || !res.TryGetProperty("file", out var f))
+        {
+            StatusBarText = "Upload failed: " + GetStr(res, "error");
+            return;
+        }
+        PendingAttachments.Add(new AttachmentItem
+        {
+            SId = GetStr(f, "sId"),
+            Filename = GetStr(f, "filename"),
+            ContentType = GetStr(f, "contentType"),
+            Size = GetLong(f, "size"),
+        });
+        StatusBarText = $"Attached {GetStr(f, "filename")}";
+    }
+
+    public async Task RunTerminalCommandAsync()
+    {
+        string cmd = TerminalCommand.Trim();
+        if (string.IsNullOrEmpty(cmd) || IsTerminalRunning) return;
+
+        IsTerminalRunning = true;
+        TerminalOutput += $"\n$ {cmd}\n";
+        StatusBarText = $"Running: {cmd}";
+        try
+        {
+            JsonElement res = await _bridge.CallAsync(new
+            {
+                cmd = "local_run_command",
+                command = cmd,
+                cwd = ".",
+                timeoutSec = 120,
+            });
+            string output = GetStr(res, "output");
+            TerminalOutput += output + "\n";
+            StatusBarText = GetBool(res, "ok") ? "Terminal command finished." : "Terminal command failed.";
+        }
+        finally
+        {
+            IsTerminalRunning = false;
+        }
+    }
+
+    public void SendTerminalOutputToAi()
+    {
+        if (string.IsNullOrWhiteSpace(TerminalOutput)) return;
+        string tail = TerminalOutput.Length > 8000
+            ? TerminalOutput[^8000..]
+            : TerminalOutput;
+        PromptText = $"Diagnose and fix the errors from this terminal output in my project:\n\n```\n{tail.Trim()}\n```";
+    }
+
+    public async Task LogoutAsync()
+    {
+        await _bridge.CallAsync(new { cmd = "logout" });
+        Workspaces.Clear();
+        Agents.Clear();
+        WorkspaceTools.Clear();
+        Conversations.Clear();
+        _allConversations.Clear();
+        StartNewConversation();
+        await RefreshFromConfigAsync();
+    }
+
+    private void OnNativeEvent(JsonElement ev)
+    {
+        _dispatcher.BeginInvoke(() => HandleNativeEventOnUiThread(ev));
+    }
+
+    private void HandleNativeEventOnUiThread(JsonElement ev)
+    {
+        string kind = GetStr(ev, "event");
+        switch (kind)
+        {
+            case "token":
+                if (_activeAssistantMsg != null)
+                {
+                    _activeAssistantMsg.StatusText = "";
+                    _activeAssistantMsg.Content += GetStr(ev, "text");
+                    MessagesUpdated?.Invoke();
+                }
+                break;
+
+            case "thought":
+                if (_activeAssistantMsg != null)
+                {
+                    _activeAssistantMsg.Thoughts += GetStr(ev, "text");
+                }
+                break;
+
+            case "status":
+            {
+                string st = GetStr(ev, "text");
+                StatusBarText = st;
+                if (_activeAssistantMsg != null) _activeAssistantMsg.StatusText = st;
+                break;
+            }
+
+            case "conversation_title":
+                ActiveConversationTitle = GetStr(ev, "title", ActiveConversationTitle);
+                break;
+
+            case "server_tool":
+                if (_activeAssistantMsg != null)
+                {
+                    string phase = GetStr(ev, "phase");
+                    string tname = GetStr(ev, "toolName", "workspace_tool");
+                    string sname = GetStr(ev, "serverName");
+                    string detail = GetStr(ev, "detail");
+                    var existing = _activeAssistantMsg.ToolActivities.LastOrDefault(t => t.ToolName == tname && t.Status == "running");
+                    if (phase == "agent_action_success" && existing != null)
+                    {
+                        existing.Status = "completed";
+                    }
+                    else if (phase == "tool_error")
+                    {
+                        if (existing != null) { existing.Status = "error"; existing.Output = detail; }
+                        else _activeAssistantMsg.ToolActivities.Add(new ToolActivityItem { Kind = "Dust Tool", ToolName = tname, ServerName = sname, Status = "error", Output = detail });
+                    }
+                    else
+                    {
+                        _activeAssistantMsg.ToolActivities.Add(new ToolActivityItem
+                        {
+                            Kind = "Dust Tool",
+                            ToolName = tname,
+                            ServerName = sname,
+                            Detail = detail,
+                            Status = phase == "agent_action_success" ? "completed" : "running",
+                        });
+                    }
+                    _activeAssistantMsg.NotifyToolsChanged();
+                    MessagesUpdated?.Invoke();
+                }
+                break;
+
+            case "local_tool":
+            {
+                string phase = GetStr(ev, "phase");
+                string tname = GetStr(ev, "toolName");
+                string diff = GetStr(ev, "diff");
+                string output = GetStr(ev, "output");
+                bool ok = GetBool(ev, "ok");
+                bool denied = GetBool(ev, "denied");
+
+                if (_activeAssistantMsg != null)
+                {
+                    var existing = _activeAssistantMsg.ToolActivities.LastOrDefault(t => t.Kind == "Local Tool" && t.ToolName == tname && t.Status == "running");
+                    if (phase == "started")
+                    {
+                        _activeAssistantMsg.ToolActivities.Add(new ToolActivityItem
+                        {
+                            Kind = "Local Tool",
+                            ToolName = tname,
+                            Detail = GetStr(ev, "args"),
+                            Status = "running",
+                        });
+                    }
+                    else
+                    {
+                        var target = existing ?? new ToolActivityItem { Kind = "Local Tool", ToolName = tname };
+                        target.Status = denied ? "denied" : (ok ? "completed" : "error");
+                        target.Output = output.Length > 2000 ? output[..2000] + "\n... [truncated]" : output;
+                        target.Diff = diff;
+                        if (existing == null) _activeAssistantMsg.ToolActivities.Add(target);
+                    }
+                    _activeAssistantMsg.NotifyToolsChanged();
+                    MessagesUpdated?.Invoke();
+                }
+
+                if (!string.IsNullOrWhiteSpace(diff))
+                {
+                    var rec = new DiffRecord { Source = $"AI: {tname}", DiffText = diff };
+                    SessionDiffs.Insert(0, rec);
+                    SelectedDiff = rec;
+                    _ = RefreshProjectTreeAsync();
+                }
+                break;
+            }
+
+            case "local_approval_request":
+                PendingApprovals.Add(new PendingApprovalItem
+                {
+                    RequestId = GetStr(ev, "requestId"),
+                    IsServerAction = false,
+                    Title = $"Allow local tool: {GetStr(ev, "toolName")}",
+                    Subtitle = GetStr(ev, "summary"),
+                    Preview = GetStr(ev, "preview"),
+                });
+                MessagesUpdated?.Invoke();
+                break;
+
+            case "server_approval_request":
+                PendingApprovals.Add(new PendingApprovalItem
+                {
+                    RequestId = GetStr(ev, "requestId"),
+                    IsServerAction = true,
+                    Title = $"Allow Dust workspace tool: {GetStr(ev, "toolName")}",
+                    Subtitle = $"Server: {GetStr(ev, "serverName", "Dust")}   Stake: {GetStr(ev, "stake", "action")}",
+                    Preview = GetStr(ev, "inputs"),
+                });
+                MessagesUpdated?.Invoke();
+                break;
+
+            case "user_question_request":
+            {
+                var q = new PendingQuestionItem
+                {
+                    RequestId = GetStr(ev, "requestId"),
+                    Question = GetStr(ev, "question"),
+                    Context = GetStr(ev, "context"),
+                    MultiSelect = GetBool(ev, "multiSelect"),
+                };
+                if (ev.TryGetProperty("options", out var opts) && opts.ValueKind == JsonValueKind.Array)
+                {
+                    int idx = 0;
+                    foreach (var o in opts.EnumerateArray())
+                    {
+                        q.Options.Add(new QuestionChoiceItem
+                        {
+                            Index = idx++,
+                            Label = GetStr(o, "label"),
+                            Description = GetStr(o, "description"),
+                        });
+                    }
+                }
+                PendingQuestions.Add(q);
+                MessagesUpdated?.Invoke();
+                break;
+            }
+
+            case "personal_auth_required":
+                PendingPersonalAuths.Add(new PersonalAuthPromptItem
+                {
+                    MessageId = GetStr(ev, "messageId"),
+                    ServerName = GetStr(ev, "serverName"),
+                    Provider = GetStr(ev, "provider"),
+                    ToolName = GetStr(ev, "toolName"),
+                    Message = GetStr(ev, "message"),
+                });
+                MessagesUpdated?.Invoke();
+                break;
+
+            case "mcp_status":
+                IsMcpActive = GetBool(ev, "active");
+                McpStatusText = IsMcpActive
+                    ? $"Native MCP Connected ({GetStr(ev, "serverId")})"
+                    : "Local Tool Bridge (Fallback)";
+                AppendLog(GetStr(ev, "note"));
+                break;
+
+            case "log":
+                AppendLog(GetStr(ev, "text"));
+                break;
+
+            case "turn_finished":
+            {
+                IsStreaming = false;
+                bool ok = GetBool(ev, "ok");
+                bool cancelled = GetBool(ev, "cancelled");
+                string cid = GetStr(ev, "conversationId");
+                string errMsg = GetStr(ev, "error");
+                if (!string.IsNullOrEmpty(cid)) ActiveConversationId = cid;
+
+                if (_activeAssistantMsg != null)
+                {
+                    _activeAssistantMsg.IsStreaming = false;
+                    _activeAssistantMsg.StatusText = "";
+                    _activeAssistantMsg.MessageId = GetStr(ev, "agentMessageId");
+                    if (!ok && !cancelled && !string.IsNullOrEmpty(errMsg))
+                    {
+                        _activeAssistantMsg.IsError = true;
+                        if (string.IsNullOrWhiteSpace(_activeAssistantMsg.Content))
+                        {
+                            _activeAssistantMsg.Content = "Error: " + errMsg;
+                        }
+                        else
+                        {
+                            _activeAssistantMsg.Content += "\n\n[Error: " + errMsg + "]";
+                        }
+                    }
+                    else if (cancelled)
+                    {
+                        _activeAssistantMsg.Content += "\n\n[Generation cancelled]";
+                    }
+                }
+                StatusBarText = ok ? "Ready" : (cancelled ? "Cancelled" : "Error: " + errMsg);
+                MessagesUpdated?.Invoke();
+                _ = RefreshConversationsListOnlyAsync();
+                break;
+            }
+        }
+    }
+
+    private async Task RefreshConversationsListOnlyAsync()
+    {
+        JsonElement convsRes = await _bridge.CallAsync(new { cmd = "list_conversations" });
+        if (GetBool(convsRes, "ok") && convsRes.TryGetProperty("conversations", out var cArr))
+        {
+            _allConversations.Clear();
+            foreach (var c in cArr.EnumerateArray())
+            {
+                _allConversations.Add(new ConversationItem
+                {
+                    SId = GetStr(c, "sId"),
+                    Title = GetStr(c, "title", "Untitled conversation"),
+                    SpaceId = GetStr(c, "spaceId"),
+                    Updated = GetLong(c, "updated"),
+                });
+            }
+            ApplyConversationFilter();
+        }
+    }
+
+    public void AppendLog(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return;
+        string entry = $"[{DateTime.Now:HH:mm:ss}] {line}\n";
+        if (LogsText.Length > 25000)
+        {
+            LogsText = LogsText[^15000..] + entry;
+        }
+        else
+        {
+            LogsText += entry;
+        }
+    }
+
+    public void OpenDustInBrowser()
+    {
+        try
+        {
+            string url = string.IsNullOrEmpty(ActiveConversationId)
+                ? ApiBaseUrl
+                : $"{ApiBaseUrl}/w/{SelectedWorkspace?.SId}/assistant/{ActiveConversationId}";
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    private static string GetStr(JsonElement el, string prop, string fallback = "")
+    {
+        if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String)
+        {
+            return v.GetString() ?? fallback;
+        }
+        return fallback;
+    }
+
+    private static bool GetBool(JsonElement el, string prop, bool fallback = false)
+    {
+        if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v))
+        {
+            if (v.ValueKind == JsonValueKind.True) return true;
+            if (v.ValueKind == JsonValueKind.False) return false;
+        }
+        return fallback;
+    }
+
+    private static long GetLong(JsonElement el, string prop, long fallback = 0)
+    {
+        if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number)
+        {
+            if (v.TryGetInt64(out long n)) return n;
+        }
+        return fallback;
+    }
+
+    public void Dispose()
+    {
+        _bridge.NativeEventReceived -= OnNativeEvent;
+        _bridge.Dispose();
+    }
+}

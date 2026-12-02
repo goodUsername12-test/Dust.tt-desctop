@@ -99,10 +99,19 @@ std::string AppConfig::api_base_url() const {
         while (!u.empty() && u.back() == '/') u.pop_back();
         return u;
     }
-    if (region == "eu" || region == "EU") {
+    if (region == "eu" || region == "EU" || region == "europe-west1") {
         return "https://eu.dust.tt";
     }
     return "https://dust.tt";
+}
+
+std::string AppConfig::effective_workos_base_url() const {
+    if (!workos_base_url.empty()) {
+        std::string u = workos_base_url;
+        while (!u.empty() && u.back() == '/') u.pop_back();
+        return u;
+    }
+    return "https://api.workos.com";
 }
 
 std::string approval_mode_to_string(ApprovalMode m) {
@@ -210,16 +219,26 @@ AppConfig load_config(const std::filesystem::path& path) {
 
     const Json& j = *parsed;
     cfg.workspace_id = j.get("workspace_id").as_string_or("");
+    cfg.workspace_name = j.get("workspace_name").as_string_or("");
     cfg.access_token = unprotect_secret(j.get("access_token").as_string_or(""));
+    cfg.refresh_token = unprotect_secret(j.get("refresh_token").as_string_or(""));
+    cfg.token_expires_at = j.get("token_expires_at").as_int(0);
     cfg.auth_mode = auth_mode_from_string(j.get("auth_mode").as_string_or("api_key"));
     cfg.region = j.get("region").as_string_or("us");
     cfg.custom_api_url = j.get("custom_api_url").as_string_or("");
+    cfg.workos_base_url = j.get("workos_base_url").as_string_or("");
     cfg.default_agent_id = j.get("default_agent_id").as_string_or("dust");
     cfg.default_agent_name = j.get("default_agent_name").as_string_or("Dust");
+    cfg.default_model_provider = j.get("default_model_provider").as_string_or("");
+    cfg.default_model_id = j.get("default_model_id").as_string_or("");
+    cfg.default_reasoning_effort = j.get("default_reasoning_effort").as_string_or("");
     if (j.contains("username") && j.get("username").is_string() && !j.get("username").as_string().empty()) {
         cfg.username = j.get("username").as_string();
     }
+    cfg.user_email = j.get("user_email").as_string_or("");
+    cfg.user_full_name = j.get("user_full_name").as_string_or("");
     cfg.timezone = j.get("timezone").as_string_or("UTC");
+    cfg.last_project_dir = j.get("last_project_dir").as_string_or("");
     if (auto am = approval_mode_from_string(j.get("approval_mode").as_string_or("suggest"))) {
         cfg.approval_mode = *am;
     }
@@ -247,14 +266,24 @@ bool save_config(const AppConfig& cfg, const std::filesystem::path& path, std::s
 
     Json j = Json::object();
     j.set("workspace_id", cfg.workspace_id);
+    if (!cfg.workspace_name.empty()) j.set("workspace_name", cfg.workspace_name);
     j.set("access_token", protect_secret(cfg.access_token));
+    if (!cfg.refresh_token.empty()) j.set("refresh_token", protect_secret(cfg.refresh_token));
+    if (cfg.token_expires_at > 0) j.set("token_expires_at", cfg.token_expires_at);
     j.set("auth_mode", auth_mode_to_string(cfg.auth_mode));
     j.set("region", cfg.region);
     if (!cfg.custom_api_url.empty()) j.set("custom_api_url", cfg.custom_api_url);
+    if (!cfg.workos_base_url.empty()) j.set("workos_base_url", cfg.workos_base_url);
     j.set("default_agent_id", cfg.default_agent_id);
     j.set("default_agent_name", cfg.default_agent_name);
+    if (!cfg.default_model_provider.empty()) j.set("default_model_provider", cfg.default_model_provider);
+    if (!cfg.default_model_id.empty()) j.set("default_model_id", cfg.default_model_id);
+    if (!cfg.default_reasoning_effort.empty()) j.set("default_reasoning_effort", cfg.default_reasoning_effort);
     j.set("username", cfg.username);
+    if (!cfg.user_email.empty()) j.set("user_email", cfg.user_email);
+    if (!cfg.user_full_name.empty()) j.set("user_full_name", cfg.user_full_name);
     j.set("timezone", cfg.timezone);
+    if (!cfg.last_project_dir.empty()) j.set("last_project_dir", cfg.last_project_dir);
     j.set("approval_mode", approval_mode_to_string(cfg.approval_mode));
     j.set("max_tool_rounds", cfg.max_tool_rounds);
     j.set("command_timeout_sec", cfg.command_timeout_sec);
@@ -282,7 +311,6 @@ bool save_config(const AppConfig& cfg, const std::filesystem::path& path, std::s
 
     std::filesystem::rename(tmp_path, path, ec);
     if (ec) {
-        // Windows rename can fail if target exists; remove then rename.
         std::filesystem::remove(path, ec);
         ec.clear();
         std::filesystem::rename(tmp_path, path, ec);

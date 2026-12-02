@@ -47,7 +47,9 @@ public:
     ApprovalMode approval_mode() const;
     void set_allow_outside_workspace(bool allow);
     bool allow_outside_workspace() const;
-    std::filesystem::path workspace_root() const { return workspace_root_; }
+    void set_workspace_root(std::filesystem::path root);
+    std::filesystem::path workspace_root() const;
+    Json list_project_tree(size_t max_entries = 600) const;
 
     // Execute a named local tool with JSON arguments. Thread-safe.
     ToolExecutionResult execute(const std::string& tool_name,

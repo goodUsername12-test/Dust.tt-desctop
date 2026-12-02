@@ -1,0 +1,1277 @@
+#include "dustcode/native_bridge.hpp"
+
+#include "dustcode/config.hpp"
+#include "dustcode/diff.hpp"
+#include "dustcode/dust_api.hpp"
+#include "dustcode/http_client.hpp"
+#include "dustcode/json.hpp"
+#include "dustcode/local_tools.hpp"
+#include "dustcode/oauth.hpp"
+#include "dustcode/tool_loop.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace dustcode;
+
+char* alloc_utf8(const std::string& s) {
+    char* buf = new char[s.size() + 1];
+    std::memcpy(buf, s.data(), s.size());
+    buf[s.size()] = '\0';
+    return buf;
+}
+
+std::string mask_token(const std::string& s) {
+    if (s.empty()) return "";
+    if (s.size() <= 8) return "********";
+    return s.substr(0, 4) + "..." + s.substr(s.size() - 4);
+}
+
+struct PendingLocalApproval {
+    bool resolved = false;
+    ApprovalDecision decision = ApprovalDecision::Deny;
+};
+
+struct PendingServerApproval {
+    bool resolved = false;
+    std::string decision = "rejected";
+};
+
+struct PendingQuestion {
+    bool resolved = false;
+    UserQuestionAnswer answer;
+};
+
+}  // namespace
+
+struct DcHandle {
+    std::filesystem::path config_path;
+    AppConfig cfg;
+    HttpClient http;
+    DustApiClient api;
+    LocalToolExecutor tools;
+    AgentSession session;
+
+    std::mutex cb_mutex;
+    DcEventCallback event_cb = nullptr;
+    void* event_userdata = nullptr;
+
+    std::mutex state_mutex;
+    std::string mcp_note;
+
+    // Async turn worker
+    std::mutex worker_mutex;
+    std::thread turn_thread;
+    std::atomic<bool> turn_running{false};
+    std::atomic<bool> cancel_turn{false};
+    std::atomic<bool> shutting_down{false};
+
+    // Pending UI interaction queues
+    std::mutex prompt_mutex;
+    std::condition_variable prompt_cv;
+    std::atomic<uint64_t> next_req_id{1};
+    std::map<std::string, PendingLocalApproval> local_approvals;
+    std::map<std::string, PendingServerApproval> server_approvals;
+    std::map<std::string, PendingQuestion> questions;
+
+    DcHandle(std::filesystem::path cfg_path, AppConfig initial_cfg, std::filesystem::path workdir)
+        : config_path(std::move(cfg_path)),
+          cfg(std::move(initial_cfg)),
+          api(cfg),
+          tools(std::move(workdir), cfg.approval_mode, cfg.allow_outside_workspace, cfg.command_timeout_sec),
+          session(api, tools) {
+        api.set_token_refresh_callback([this](const AppConfig& updated) {
+            std::lock_guard<std::mutex> lock(state_mutex);
+            cfg = updated;
+            save_config(cfg, config_path);
+        });
+
+        tools.set_approval_callback([this](const ToolApprovalRequest& req) -> ApprovalDecision {
+            return wait_local_approval(req);
+        });
+    }
+
+    ~DcHandle() {
+        shutting_down.store(true);
+        cancel_turn.store(true);
+        prompt_cv.notify_all();
+        if (turn_thread.joinable()) {
+            turn_thread.join();
+        }
+        session.stop_bridge();
+    }
+
+    void emit_event(const Json& payload) {
+        DcEventCallback cb = nullptr;
+        void* ud = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex);
+            cb = event_cb;
+            ud = event_userdata;
+        }
+        if (cb) {
+            std::string dumped = payload.dump();
+            cb(dumped.c_str(), ud);
+        }
+    }
+
+    void emit_simple(const std::string& name, const std::string& field, const std::string& val) {
+        Json ev = Json::object();
+        ev.set("event", name);
+        ev.set(field, val);
+        emit_event(ev);
+    }
+
+    ApprovalDecision wait_local_approval(const ToolApprovalRequest& req) {
+        std::string req_id = "loc_" + std::to_string(next_req_id.fetch_add(1));
+        {
+            std::lock_guard<std::mutex> lock(prompt_mutex);
+            local_approvals[req_id] = PendingLocalApproval{};
+        }
+
+        Json ev = Json::object();
+        ev.set("event", "local_approval_request");
+        ev.set("requestId", req_id);
+        ev.set("toolName", req.tool_name);
+        ev.set("summary", req.summary);
+        ev.set("preview", req.preview_diff_or_cmd);
+        ev.set("isMutating", req.is_mutating);
+        emit_event(ev);
+
+        std::unique_lock<std::mutex> lk(prompt_mutex);
+        prompt_cv.wait(lk, [&]() {
+            return shutting_down.load() || cancel_turn.load() || local_approvals[req_id].resolved;
+        });
+        ApprovalDecision dec = ApprovalDecision::Deny;
+        if (local_approvals[req_id].resolved) {
+            dec = local_approvals[req_id].decision;
+        }
+        local_approvals.erase(req_id);
+        return dec;
+    }
+
+    std::string wait_server_approval(const ServerActionApprovalInfo& info) {
+        std::string req_id = "srv_" + std::to_string(next_req_id.fetch_add(1));
+        {
+            std::lock_guard<std::mutex> lock(prompt_mutex);
+            server_approvals[req_id] = PendingServerApproval{};
+        }
+
+        Json ev = Json::object();
+        ev.set("event", "server_approval_request");
+        ev.set("requestId", req_id);
+        ev.set("conversationId", info.conversation_id);
+        ev.set("messageId", info.message_id);
+        ev.set("actionId", info.action_id);
+        ev.set("toolName", info.tool_name);
+        ev.set("serverName", info.server_name);
+        ev.set("stake", info.stake);
+        ev.set("inputs", info.inputs_json);
+        emit_event(ev);
+
+        std::unique_lock<std::mutex> lk(prompt_mutex);
+        prompt_cv.wait(lk, [&]() {
+            return shutting_down.load() || cancel_turn.load() || server_approvals[req_id].resolved;
+        });
+        std::string dec = "rejected";
+        if (server_approvals[req_id].resolved) {
+            dec = server_approvals[req_id].decision;
+        }
+        server_approvals.erase(req_id);
+        return dec;
+    }
+
+    UserQuestionAnswer wait_user_question(const std::string& msg_id,
+                                          const std::string& action_id,
+                                          const UserQuestionPayload& q) {
+        std::string req_id = "ask_" + std::to_string(next_req_id.fetch_add(1));
+        {
+            std::lock_guard<std::mutex> lock(prompt_mutex);
+            questions[req_id] = PendingQuestion{};
+        }
+
+        Json ev = Json::object();
+        ev.set("event", "user_question_request");
+        ev.set("requestId", req_id);
+        ev.set("messageId", msg_id);
+        ev.set("actionId", action_id);
+        ev.set("question", q.question);
+        ev.set("context", q.context);
+        ev.set("multiSelect", q.multi_select);
+        Json opts = Json::array();
+        for (const auto& o : q.options) {
+            Json oo = Json::object();
+            oo.set("label", o.label);
+            oo.set("description", o.description);
+            opts.push_back(std::move(oo));
+        }
+        ev.set("options", std::move(opts));
+        emit_event(ev);
+
+        std::unique_lock<std::mutex> lk(prompt_mutex);
+        prompt_cv.wait(lk, [&]() {
+            return shutting_down.load() || cancel_turn.load() || questions[req_id].resolved;
+        });
+        UserQuestionAnswer ans;
+        if (questions[req_id].resolved) {
+            ans = questions[req_id].answer;
+        }
+        questions.erase(req_id);
+        return ans;
+    }
+
+    Json build_config_json() {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        Json out = Json::object();
+        out.set("ok", true);
+        out.set("hasCredentials", cfg.has_credentials());
+        out.set("authMode", auth_mode_to_string(cfg.auth_mode));
+        out.set("workspaceId", cfg.workspace_id);
+        out.set("workspaceName", cfg.workspace_name);
+        out.set("maskedToken", mask_token(cfg.access_token));
+        out.set("hasRefreshToken", !cfg.refresh_token.empty());
+        out.set("tokenExpiresAt", cfg.token_expires_at);
+        out.set("region", cfg.region);
+        out.set("apiBaseUrl", cfg.api_base_url());
+        out.set("customApiUrl", cfg.custom_api_url);
+        out.set("workosBaseUrl", cfg.workos_base_url);
+        out.set("defaultAgentId", cfg.default_agent_id);
+        out.set("defaultAgentName", cfg.default_agent_name);
+        out.set("defaultModelProvider", cfg.default_model_provider);
+        out.set("defaultModelId", cfg.default_model_id);
+        out.set("defaultReasoningEffort", cfg.default_reasoning_effort);
+        out.set("username", cfg.username);
+        out.set("userEmail", cfg.user_email);
+        out.set("userFullName", cfg.user_full_name);
+        out.set("timezone", cfg.timezone);
+        out.set("approvalMode", approval_mode_to_string(tools.approval_mode()));
+        out.set("allowOutsideWorkspace", tools.allow_outside_workspace());
+        out.set("maxToolRounds", cfg.max_tool_rounds);
+        out.set("commandTimeoutSec", cfg.command_timeout_sec);
+        out.set("workdir", tools.workspace_root().string());
+        out.set("configPath", config_path.string());
+        out.set("mcpActive", session.is_native_mcp_active());
+        out.set("mcpServerId", session.mcp_server_id());
+        out.set("mcpNote", mcp_note);
+        return out;
+    }
+
+    void start_mcp_bridge_internal() {
+        std::string note;
+        session.start_bridge(
+            &note,
+            [this](const std::string& log_msg) {
+                emit_simple("log", "text", log_msg);
+            },
+            [this](const std::string& phase, const std::string& tool_name,
+                   const Json& args, const ToolExecutionResult* res) {
+                Json ev = Json::object();
+                ev.set("event", "local_tool");
+                ev.set("phase", phase);
+                ev.set("toolName", tool_name);
+                ev.set("args", args.dump());
+                if (res) {
+                    ev.set("ok", res->ok);
+                    ev.set("denied", res->denied);
+                    ev.set("output", res->output);
+                    ev.set("diff", res->diff_preview);
+                }
+                emit_event(ev);
+            });
+        {
+            std::lock_guard<std::mutex> lock(state_mutex);
+            mcp_note = note;
+        }
+        Json st = Json::object();
+        st.set("event", "mcp_status");
+        st.set("active", session.is_native_mcp_active());
+        st.set("serverId", session.mcp_server_id());
+        st.set("note", note);
+        emit_event(st);
+    }
+
+    Json handle_command(const Json& req) {
+        std::string cmd = req.get("cmd").as_string_or("");
+        Json err = Json::object();
+        err.set("ok", false);
+
+        if (cmd == "get_config") {
+            return build_config_json();
+        }
+
+        if (cmd == "save_config") {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                if (req.contains("workspaceId")) cfg.workspace_id = req.get("workspaceId").as_string_or("");
+                if (req.contains("workspaceName")) cfg.workspace_name = req.get("workspaceName").as_string_or("");
+                if (req.contains("accessToken") && !req.get("accessToken").as_string_or("").empty()) {
+                    cfg.access_token = req.get("accessToken").as_string();
+                }
+                if (req.contains("refreshToken")) cfg.refresh_token = req.get("refreshToken").as_string_or("");
+                if (req.contains("tokenExpiresAt")) cfg.token_expires_at = req.get("tokenExpiresAt").as_int(0);
+                if (req.contains("authMode")) cfg.auth_mode = auth_mode_from_string(req.get("authMode").as_string_or("api_key"));
+                if (req.contains("region")) cfg.region = req.get("region").as_string_or("us");
+                if (req.contains("customApiUrl")) cfg.custom_api_url = req.get("customApiUrl").as_string_or("");
+                if (req.contains("workosBaseUrl")) cfg.workos_base_url = req.get("workosBaseUrl").as_string_or("");
+                if (req.contains("defaultAgentId")) cfg.default_agent_id = req.get("defaultAgentId").as_string_or("dust");
+                if (req.contains("defaultAgentName")) cfg.default_agent_name = req.get("defaultAgentName").as_string_or("Dust");
+                if (req.contains("defaultModelProvider")) cfg.default_model_provider = req.get("defaultModelProvider").as_string_or("");
+                if (req.contains("defaultModelId")) cfg.default_model_id = req.get("defaultModelId").as_string_or("");
+                if (req.contains("defaultReasoningEffort")) cfg.default_reasoning_effort = req.get("defaultReasoningEffort").as_string_or("");
+                if (req.contains("username")) cfg.username = req.get("username").as_string_or(cfg.username);
+                if (req.contains("userEmail")) cfg.user_email = req.get("userEmail").as_string_or("");
+                if (req.contains("userFullName")) cfg.user_full_name = req.get("userFullName").as_string_or("");
+                if (req.contains("timezone")) cfg.timezone = req.get("timezone").as_string_or("UTC");
+                if (req.contains("approvalMode")) {
+                    if (auto am = approval_mode_from_string(req.get("approvalMode").as_string_or(""))) {
+                        cfg.approval_mode = *am;
+                        tools.set_approval_mode(*am);
+                    }
+                }
+                if (req.contains("allowOutsideWorkspace")) {
+                    cfg.allow_outside_workspace = req.get("allowOutsideWorkspace").as_bool(false);
+                    tools.set_allow_outside_workspace(cfg.allow_outside_workspace);
+                }
+                if (req.contains("maxToolRounds")) {
+                    cfg.max_tool_rounds = std::clamp(static_cast<int>(req.get("maxToolRounds").as_int(20)), 1, 100);
+                }
+                if (req.contains("commandTimeoutSec")) {
+                    cfg.command_timeout_sec = std::clamp(static_cast<int>(req.get("commandTimeoutSec").as_int(60)), 5, 600);
+                }
+                if (req.contains("lastProjectDir")) {
+                    cfg.last_project_dir = req.get("lastProjectDir").as_string_or("");
+                }
+                std::string save_err;
+                if (!save_config(cfg, config_path, &save_err)) {
+                    err.set("error", save_err);
+                    return err;
+                }
+                api.update_config(cfg);
+            }
+            return build_config_json();
+        }
+
+        if (cmd == "logout") {
+            session.stop_bridge();
+            session.reset_conversation();
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                delete_config(config_path);
+                cfg = AppConfig{};
+                cfg.last_project_dir = tools.workspace_root().string();
+                api.update_config(cfg);
+                mcp_note = "Signed out";
+            }
+            Json ok = Json::object();
+            ok.set("ok", true);
+            return ok;
+        }
+
+        if (cmd == "set_workdir") {
+            std::string dir = req.get("path").as_string_or("");
+            if (dir.empty()) {
+                err.set("error", "Missing path");
+                return err;
+            }
+            std::error_code ec;
+            std::filesystem::path p(dir);
+            if (!std::filesystem::exists(p, ec) || !std::filesystem::is_directory(p, ec)) {
+                err.set("error", "Directory does not exist: " + dir);
+                return err;
+            }
+            tools.set_workspace_root(p);
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.last_project_dir = tools.workspace_root().string();
+                save_config(cfg, config_path);
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("workdir", tools.workspace_root().string());
+            return out;
+        }
+
+        if (cmd == "set_approval_mode") {
+            auto am = approval_mode_from_string(req.get("mode").as_string_or(""));
+            if (!am) {
+                err.set("error", "Invalid approval mode");
+                return err;
+            }
+            tools.set_approval_mode(*am);
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.approval_mode = *am;
+                save_config(cfg, config_path);
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("approvalMode", approval_mode_to_string(*am));
+            return out;
+        }
+
+        if (cmd == "set_allow_outside") {
+            bool allow = req.get("allow").as_bool(false);
+            tools.set_allow_outside_workspace(allow);
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.allow_outside_workspace = allow;
+                save_config(cfg, config_path);
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("allowOutsideWorkspace", allow);
+            return out;
+        }
+
+        if (cmd == "oauth_start_device") {
+            std::string wos_url;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                wos_url = req.get("workosBaseUrl").as_string_or(cfg.effective_workos_base_url());
+            }
+            DeviceAuthStartResult r = oauth_start_device_flow(http, wos_url);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            out.set("deviceCode", r.device_code);
+            out.set("userCode", r.user_code);
+            out.set("verificationUri", r.verification_uri);
+            out.set("verificationUriComplete", r.verification_uri_complete);
+            out.set("expiresIn", r.expires_in);
+            out.set("interval", r.interval);
+            return out;
+        }
+
+        if (cmd == "oauth_poll_once") {
+            std::string dcode = req.get("deviceCode").as_string_or("");
+            if (dcode.empty()) {
+                err.set("error", "Missing deviceCode");
+                return err;
+            }
+            std::string wos_url;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                wos_url = req.get("workosBaseUrl").as_string_or(cfg.effective_workos_base_url());
+            }
+            OAuthTokenResult r = oauth_poll_device_token(http, dcode, wos_url);
+            Json out = Json::object();
+            if (r.status == OAuthPollStatus::Pending) {
+                out.set("ok", true);
+                out.set("status", "pending");
+                return out;
+            }
+            if (r.status == OAuthPollStatus::SlowDown) {
+                out.set("ok", true);
+                out.set("status", "slow_down");
+                return out;
+            }
+            if (r.status == OAuthPollStatus::Success) {
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex);
+                    cfg.auth_mode = AuthMode::OAuthToken;
+                    cfg.access_token = r.access_token;
+                    cfg.refresh_token = r.refresh_token;
+                    cfg.token_expires_at = r.expires_at;
+                    if (cfg.custom_api_url.empty()) {
+                        cfg.region = r.region;
+                    }
+                    api.update_config(cfg);
+                    save_config(cfg, config_path);
+                }
+                out.set("ok", true);
+                out.set("status", "success");
+                out.set("region", r.region);
+                out.set("expiresAt", r.expires_at);
+                return out;
+            }
+            out.set("ok", false);
+            out.set("status", "failed");
+            out.set("error", r.error);
+            return out;
+        }
+
+        if (cmd == "oauth_refresh") {
+            std::string ref_err;
+            bool ok = api.force_refresh_token(&ref_err);
+            Json out = Json::object();
+            out.set("ok", ok);
+            if (!ok) out.set("error", ref_err);
+            return out;
+        }
+
+        if (cmd == "fetch_me") {
+            UserProfile profile;
+            DustApiResult r = api.get_me(profile);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                if (!profile.username.empty()) cfg.username = profile.username;
+                if (!profile.email.empty()) cfg.user_email = profile.email;
+                if (!profile.full_name.empty()) cfg.user_full_name = profile.full_name;
+                if (cfg.workspace_id.empty()) {
+                    if (!profile.selected_workspace.empty()) {
+                        cfg.workspace_id = profile.selected_workspace;
+                    } else if (!profile.workspaces.empty()) {
+                        cfg.workspace_id = profile.workspaces[0].sid;
+                        cfg.workspace_name = profile.workspaces[0].name;
+                    }
+                }
+                for (const auto& ws : profile.workspaces) {
+                    if (ws.sid == cfg.workspace_id) {
+                        cfg.workspace_name = ws.name;
+                        break;
+                    }
+                }
+                api.update_config(cfg);
+                save_config(cfg, config_path);
+            }
+            Json u = Json::object();
+            u.set("sId", profile.sid);
+            u.set("username", profile.username);
+            u.set("email", profile.email);
+            u.set("firstName", profile.first_name);
+            u.set("lastName", profile.last_name);
+            u.set("fullName", profile.full_name);
+            u.set("selectedWorkspace", profile.selected_workspace);
+            out.set("user", std::move(u));
+
+            Json ws_arr = Json::array();
+            for (const auto& ws : profile.workspaces) {
+                Json w = Json::object();
+                w.set("sId", ws.sid);
+                w.set("name", ws.name);
+                w.set("role", ws.role);
+                ws_arr.push_back(std::move(w));
+            }
+            out.set("workspaces", std::move(ws_arr));
+            return out;
+        }
+
+        if (cmd == "select_workspace") {
+            std::string wsid = req.get("workspaceId").as_string_or("");
+            std::string wsname = req.get("workspaceName").as_string_or("");
+            if (wsid.empty()) {
+                err.set("error", "Missing workspaceId");
+                return err;
+            }
+            session.stop_bridge();
+            session.reset_conversation();
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.workspace_id = wsid;
+                if (!wsname.empty()) cfg.workspace_name = wsname;
+                api.update_config(cfg);
+                save_config(cfg, config_path);
+            }
+            start_mcp_bridge_internal();
+            return build_config_json();
+        }
+
+        if (cmd == "list_agents") {
+            std::string view = req.get("view").as_string_or("");
+            std::vector<AgentInfo> agents;
+            DustApiResult r = api.list_agents(agents, view);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            Json arr = Json::array();
+            for (const auto& a : agents) {
+                if (a.status != "active") continue;
+                Json item = Json::object();
+                item.set("sId", a.sid);
+                item.set("name", a.name);
+                item.set("description", a.description);
+                item.set("scope", a.scope);
+                item.set("providerId", a.provider_id);
+                item.set("modelId", a.model_id);
+                item.set("userFavorite", a.user_favorite);
+                arr.push_back(std::move(item));
+            }
+            out.set("agents", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "list_conversations") {
+            std::vector<ConversationSummary> convs;
+            DustApiResult r = api.list_conversations(convs);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            Json arr = Json::array();
+            for (const auto& c : convs) {
+                Json item = Json::object();
+                item.set("sId", c.sid);
+                item.set("title", c.title);
+                item.set("visibility", c.visibility);
+                item.set("spaceId", c.space_id);
+                item.set("created", c.created);
+                item.set("updated", c.updated);
+                arr.push_back(std::move(item));
+            }
+            out.set("conversations", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "get_conversation") {
+            std::string cid = req.get("conversationId").as_string_or("");
+            if (cid.empty()) {
+                err.set("error", "Missing conversationId");
+                return err;
+            }
+            std::string title;
+            std::vector<ConversationMessageRecord> msgs;
+            DustApiResult r = api.get_conversation(cid, title, msgs);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            std::vector<std::string> done_ids;
+            for (const auto& hm : msgs) { if (!hm.sid.empty()) done_ids.push_back(hm.sid); }
+            session.set_conversation_id(cid, done_ids);
+            out.set("conversationId", cid);
+            out.set("title", title);
+            Json arr = Json::array();
+            for (const auto& m : msgs) {
+                Json item = Json::object();
+                item.set("sId", m.sid);
+                item.set("type", m.type);
+                item.set("authorName", m.author_name);
+                item.set("agentSid", m.agent_sid);
+                item.set("content", m.content);
+                item.set("status", m.status);
+                item.set("created", m.created);
+                Json tools_arr = Json::array();
+                for (const auto& ts : m.tool_summaries) tools_arr.push_back(ts);
+                item.set("tools", std::move(tools_arr));
+                arr.push_back(std::move(item));
+            }
+            out.set("messages", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "list_spaces") {
+            std::vector<SpaceInfo> spaces;
+            DustApiResult r = api.list_spaces(spaces, true);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            Json arr = Json::array();
+            for (const auto& s : spaces) {
+                Json item = Json::object();
+                item.set("sId", s.sid);
+                item.set("name", s.name);
+                item.set("kind", s.kind);
+                item.set("isRestricted", s.is_restricted);
+                arr.push_back(std::move(item));
+            }
+            out.set("spaces", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "list_workspace_tools") {
+            std::string requested_space = req.get("spaceId").as_string_or("");
+            std::vector<std::string> space_ids;
+            if (!requested_space.empty()) {
+                space_ids.push_back(requested_space);
+            } else {
+                std::vector<SpaceInfo> spaces;
+                DustApiResult sr = api.list_spaces(spaces, false);
+                if (!sr.ok) {
+                    err.set("error", sr.error);
+                    return err;
+                }
+                for (const auto& s : spaces) {
+                    if (s.kind == "global" || s.kind == "regular" || s.kind == "system") {
+                        space_ids.push_back(s.sid);
+                    }
+                }
+            }
+
+            std::set<std::string> seen_ids;
+            Json arr = Json::array();
+            for (const auto& sid : space_ids) {
+                std::vector<McpServerViewInfo> views;
+                DustApiResult vr = api.list_mcp_server_views(sid, views, true);
+                if (!vr.ok) continue;
+                for (const auto& v : views) {
+                    if (!seen_ids.insert(v.sid).second) continue;
+                    Json item = Json::object();
+                    item.set("sId", v.sid);
+                    item.set("spaceId", v.space_id);
+                    item.set("name", v.name);
+                    item.set("serverName", v.server_name);
+                    item.set("description", v.description);
+                    item.set("serverType", v.server_type);
+                    item.set("authProvider", v.auth_provider);
+                    Json tarr = Json::array();
+                    for (const auto& t : v.tools) {
+                        Json to = Json::object();
+                        to.set("name", t.name);
+                        to.set("description", t.description);
+                        to.set("readOnly", t.read_only);
+                        tarr.push_back(std::move(to));
+                    }
+                    item.set("tools", std::move(tarr));
+                    arr.push_back(std::move(item));
+                }
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("tools", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "list_skills") {
+            std::vector<SkillInfo> skills;
+            DustApiResult r = api.list_skills(skills);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            Json arr = Json::array();
+            for (const auto& sk : skills) {
+                Json item = Json::object();
+                item.set("sId", sk.sid);
+                item.set("name", sk.name);
+                item.set("description", sk.description);
+                item.set("status", sk.status);
+                item.set("availability", sk.availability);
+                arr.push_back(std::move(item));
+            }
+            out.set("skills", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "list_pod_files") {
+            std::string pid = req.get("podId").as_string_or("");
+            if (pid.empty()) {
+                err.set("error", "Missing podId");
+                return err;
+            }
+            std::vector<std::string> files;
+            DustApiResult r = api.list_pod_files(pid, files);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            Json arr = Json::array();
+            for (const auto& f : files) arr.push_back(f);
+            out.set("files", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "start_mcp_bridge") {
+            start_mcp_bridge_internal();
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("active", session.is_native_mcp_active());
+            out.set("serverId", session.mcp_server_id());
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                out.set("note", mcp_note);
+            }
+            return out;
+        }
+
+        if (cmd == "stop_mcp_bridge") {
+            session.stop_bridge();
+            Json out = Json::object();
+            out.set("ok", true);
+            return out;
+        }
+
+        if (cmd == "set_session") {
+            if (req.contains("agentSid")) {
+                std::string asid = req.get("agentSid").as_string_or("dust");
+                std::string aname = req.get("agentName").as_string_or(asid);
+                session.set_agent(asid, aname);
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.default_agent_id = asid;
+                cfg.default_agent_name = aname;
+                save_config(cfg, config_path);
+            }
+            if (req.contains("modelProvider") || req.contains("modelId") || req.contains("reasoningEffort")) {
+                std::string prov = req.get("modelProvider").as_string_or("");
+                std::string mid = req.get("modelId").as_string_or("");
+                std::string eff = req.get("reasoningEffort").as_string_or("");
+                if (!prov.empty() && !mid.empty()) {
+                    ModelSelection ms;
+                    ms.provider_id = prov;
+                    ms.model_id = mid;
+                    ms.reasoning_effort = eff;
+                    session.set_model_selection(ms);
+                } else {
+                    session.set_model_selection(std::nullopt);
+                }
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.default_model_provider = prov;
+                cfg.default_model_id = mid;
+                cfg.default_reasoning_effort = eff;
+                save_config(cfg, config_path);
+            }
+            if (req.contains("spaceId")) {
+                session.set_space_id(req.get("spaceId").as_string_or(""));
+            }
+            if (req.contains("conversationId")) {
+                session.set_conversation_id(req.get("conversationId").as_string_or(""));
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            return out;
+        }
+
+        if (cmd == "reset_conversation") {
+            session.reset_conversation();
+            Json out = Json::object();
+            out.set("ok", true);
+            return out;
+        }
+
+        if (cmd == "upload_file") {
+            std::string fpath = req.get("path").as_string_or("");
+            std::string mime = req.get("contentType").as_string_or("");
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            if (fpath.empty()) {
+                err.set("error", "Missing path");
+                return err;
+            }
+            UploadedFileInfo info;
+            DustApiResult r = api.upload_file(std::filesystem::path(fpath), mime, info, cid);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            Json f = Json::object();
+            f.set("sId", info.sid);
+            f.set("filename", info.filename);
+            f.set("contentType", info.content_type);
+            f.set("size", info.size);
+            out.set("file", std::move(f));
+            return out;
+        }
+
+        if (cmd == "send_turn_async") {
+            std::string message = req.get("message").as_string_or("");
+            if (message.empty()) {
+                err.set("error", "Message cannot be empty");
+                return err;
+            }
+            if (turn_running.exchange(true)) {
+                err.set("error", "A response is already streaming");
+                return err;
+            }
+
+            std::vector<UploadedFileInfo> attachments;
+            if (req.get("attachments").is_array()) {
+                for (const auto& a : req.get("attachments").as_array()) {
+                    if (!a.is_object()) continue;
+                    UploadedFileInfo ui;
+                    ui.sid = a.get("sId").as_string_or("");
+                    ui.filename = a.get("filename").as_string_or("");
+                    ui.content_type = a.get("contentType").as_string_or("");
+                    if (!ui.sid.empty()) attachments.push_back(std::move(ui));
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(worker_mutex);
+                if (turn_thread.joinable()) turn_thread.join();
+                cancel_turn.store(false);
+                turn_thread = std::thread([this, message = std::move(message), attachments = std::move(attachments)]() {
+                    TurnCallbacks cb;
+                    cb.on_token = [this](std::string_view tok) {
+                        emit_simple("token", "text", std::string(tok));
+                    };
+                    cb.on_thought = [this](std::string_view th) {
+                        emit_simple("thought", "text", std::string(th));
+                    };
+                    cb.on_status = [this](const std::string& st) {
+                        emit_simple("status", "text", st);
+                    };
+                    cb.on_conversation_title = [this](const std::string& title) {
+                        emit_simple("conversation_title", "title", title);
+                    };
+                    cb.on_server_tool_event = [this](const std::string& phase, const std::string& tool_name,
+                                                     const std::string& server_name, const std::string& detail) {
+                        Json ev = Json::object();
+                        ev.set("event", "server_tool");
+                        ev.set("phase", phase);
+                        ev.set("toolName", tool_name);
+                        ev.set("serverName", server_name);
+                        ev.set("detail", detail);
+                        emit_event(ev);
+                    };
+                    cb.on_local_tool_done = [this](const std::string& tool_name, const ToolExecutionResult& res) {
+                        Json ev = Json::object();
+                        ev.set("event", "local_tool");
+                        ev.set("phase", "done");
+                        ev.set("toolName", tool_name);
+                        ev.set("ok", res.ok);
+                        ev.set("denied", res.denied);
+                        ev.set("output", res.output);
+                        ev.set("diff", res.diff_preview);
+                        emit_event(ev);
+                    };
+                    cb.on_approve_server_action_ex = [this](const ServerActionApprovalInfo& info) -> std::string {
+                        return wait_server_approval(info);
+                    };
+                    cb.on_user_question = [this](const std::string& mid, const std::string& aid,
+                                                 const UserQuestionPayload& q) -> UserQuestionAnswer {
+                        return wait_user_question(mid, aid, q);
+                    };
+                    cb.on_personal_auth_required = [this](const PersonalAuthErrorInfo& pa, const std::string& mid) {
+                        Json ev = Json::object();
+                        ev.set("event", "personal_auth_required");
+                        ev.set("messageId", mid);
+                        ev.set("mcpServerId", pa.mcp_server_id);
+                        ev.set("serverName", pa.mcp_server_display_name);
+                        ev.set("provider", pa.provider);
+                        ev.set("toolName", pa.tool_name);
+                        ev.set("message", pa.message);
+                        emit_event(ev);
+                    };
+
+                    TurnResult tr = session.send_turn(message, cb, &cancel_turn, attachments);
+                    turn_running.store(false);
+
+                    Json fin = Json::object();
+                    fin.set("event", "turn_finished");
+                    fin.set("ok", tr.ok);
+                    fin.set("cancelled", tr.cancelled);
+                    fin.set("conversationId", tr.conversation_id);
+                    fin.set("agentMessageId", tr.agent_message_id);
+                    fin.set("finalText", tr.final_text);
+                    fin.set("error", tr.error);
+                    fin.set("localToolCalls", tr.local_tool_calls_executed);
+                    emit_event(fin);
+                });
+            }
+
+            Json out = Json::object();
+            out.set("ok", true);
+            return out;
+        }
+
+        if (cmd == "cancel_turn") {
+            cancel_turn.store(true);
+            prompt_cv.notify_all();
+            Json out = Json::object();
+            out.set("ok", true);
+            return out;
+        }
+
+        if (cmd == "retry_message") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            std::string mid = req.get("messageId").as_string_or("");
+            bool blocked_only = req.get("blockedOnly").as_bool(false);
+            if (cid.empty() || mid.empty()) {
+                err.set("error", "Missing conversationId or messageId");
+                return err;
+            }
+            DustApiResult r = api.retry_message(cid, mid, blocked_only);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            if (!r.ok) out.set("error", r.error);
+            return out;
+        }
+
+        if (cmd == "respond_local_approval") {
+            std::string rid = req.get("requestId").as_string_or("");
+            std::string dec = req.get("decision").as_string_or("deny");
+            {
+                std::lock_guard<std::mutex> lock(prompt_mutex);
+                auto it = local_approvals.find(rid);
+                if (it != local_approvals.end()) {
+                    it->second.resolved = true;
+                    if (dec == "allow_once") it->second.decision = ApprovalDecision::AllowOnce;
+                    else if (dec == "allow_always") it->second.decision = ApprovalDecision::AllowAlwaysForTool;
+                    else it->second.decision = ApprovalDecision::Deny;
+                }
+            }
+            prompt_cv.notify_all();
+            Json out = Json::object();
+            out.set("ok", true);
+            return out;
+        }
+
+        if (cmd == "respond_server_approval") {
+            std::string rid = req.get("requestId").as_string_or("");
+            std::string dec = req.get("decision").as_string_or("rejected");
+            if (dec != "approved" && dec != "always_approved" && dec != "rejected") {
+                dec = "rejected";
+            }
+            {
+                std::lock_guard<std::mutex> lock(prompt_mutex);
+                auto it = server_approvals.find(rid);
+                if (it != server_approvals.end()) {
+                    it->second.resolved = true;
+                    it->second.decision = dec;
+                }
+            }
+            prompt_cv.notify_all();
+            Json out = Json::object();
+            out.set("ok", true);
+            return out;
+        }
+
+        if (cmd == "respond_user_question") {
+            std::string rid = req.get("requestId").as_string_or("");
+            bool cancelled = req.get("cancelled").as_bool(false);
+            UserQuestionAnswer ans;
+            ans.answered = !cancelled;
+            if (req.get("selectedOptions").is_array()) {
+                for (const auto& v : req.get("selectedOptions").as_array()) {
+                    ans.selected_options.push_back(static_cast<int>(v.as_int(0)));
+                }
+            }
+            ans.custom_response = req.get("customResponse").as_string_or("");
+            {
+                std::lock_guard<std::mutex> lock(prompt_mutex);
+                auto it = questions.find(rid);
+                if (it != questions.end()) {
+                    it->second.resolved = true;
+                    it->second.answer = std::move(ans);
+                }
+            }
+            prompt_cv.notify_all();
+            Json out = Json::object();
+            out.set("ok", true);
+            return out;
+        }
+
+        if (cmd == "local_list_tree") {
+            size_t max_entries = static_cast<size_t>(std::clamp<int64_t>(req.get("maxEntries").as_int(600), 10, 5000));
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("root", tools.workspace_root().string());
+            out.set("entries", tools.list_project_tree(max_entries));
+            return out;
+        }
+
+        if (cmd == "local_read_file") {
+            std::string raw_path = req.get("path").as_string_or("");
+            std::filesystem::path resolved;
+            std::string perr;
+            if (!tools.resolve_safe_path(raw_path, resolved, perr)) {
+                err.set("error", perr);
+                return err;
+            }
+            std::error_code ec;
+            if (!std::filesystem::exists(resolved, ec) || !std::filesystem::is_regular_file(resolved, ec)) {
+                err.set("error", "File not found: " + raw_path);
+                return err;
+            }
+            auto sz = std::filesystem::file_size(resolved, ec);
+            if (ec || sz > 2u * 1024u * 1024u) {
+                err.set("error", "File too large (> 2 MB)");
+                return err;
+            }
+            std::ifstream ifs(resolved, std::ios::binary);
+            if (!ifs) {
+                err.set("error", "Cannot open file: " + raw_path);
+                return err;
+            }
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("path", raw_path);
+            out.set("content", ss.str());
+            return out;
+        }
+
+        if (cmd == "local_write_file") {
+            std::string raw_path = req.get("path").as_string_or("");
+            std::string content = req.get("content").as_string_or("");
+            std::filesystem::path resolved;
+            std::string perr;
+            if (!tools.resolve_safe_path(raw_path, resolved, perr)) {
+                err.set("error", perr);
+                return err;
+            }
+            std::string old_text;
+            {
+                std::ifstream ifs(resolved, std::ios::binary);
+                if (ifs) {
+                    std::ostringstream ss;
+                    ss << ifs.rdbuf();
+                    old_text = ss.str();
+                }
+            }
+            std::error_code ec;
+            if (resolved.has_parent_path()) {
+                std::filesystem::create_directories(resolved.parent_path(), ec);
+            }
+            std::ofstream ofs(resolved, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                err.set("error", "Failed to open file for writing: " + raw_path);
+                return err;
+            }
+            ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+            if (!ofs) {
+                err.set("error", "Write error: " + raw_path);
+                return err;
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("diff", generate_unified_diff(raw_path, old_text, content, 3, false));
+            return out;
+        }
+
+        if (cmd == "local_run_command") {
+            // Direct user-initiated terminal execution in project workbench (bypasses AI approval prompt)
+            std::string command = req.get("command").as_string_or("");
+            std::string cwd = req.get("cwd").as_string_or(".");
+            int timeout_sec = static_cast<int>(req.get("timeoutSec").as_int(60));
+            LocalToolExecutor direct_exec(tools.workspace_root(), ApprovalMode::FullAuto,
+                                          tools.allow_outside_workspace(), timeout_sec);
+            Json args = Json::object();
+            args.set("command", command);
+            args.set("cwd", cwd);
+            args.set("timeout_sec", timeout_sec);
+            ToolExecutionResult r = direct_exec.execute("run_command", args);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("output", r.output);
+            return out;
+        }
+
+        if (cmd == "local_generate_diff") {
+            std::string path = req.get("path").as_string_or("file");
+            std::string old_t = req.get("oldText").as_string_or("");
+            std::string new_t = req.get("newText").as_string_or("");
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("diff", generate_unified_diff(path, old_t, new_t, 3, false));
+            return out;
+        }
+
+        err.set("error", "Unknown command: " + cmd);
+        return err;
+    }
+};
+
+extern "C" {
+
+DUSTCODE_API const char* dc_version(void) {
+    return "2.0.0";
+}
+
+DUSTCODE_API DcHandle* dc_create(const char* config_path_utf8, const char* workdir_utf8) {
+    try {
+        std::filesystem::path cfg_path = (config_path_utf8 && *config_path_utf8)
+                                             ? std::filesystem::path(config_path_utf8)
+                                             : default_config_path();
+        AppConfig loaded = load_config(cfg_path);
+        apply_env_overrides(loaded);
+
+        std::filesystem::path wd;
+        std::error_code ec;
+        if (workdir_utf8 && *workdir_utf8 && std::filesystem::exists(workdir_utf8, ec) &&
+            std::filesystem::is_directory(workdir_utf8, ec)) {
+            wd = std::filesystem::path(workdir_utf8);
+        } else if (!loaded.last_project_dir.empty() && std::filesystem::exists(loaded.last_project_dir, ec) &&
+                   std::filesystem::is_directory(loaded.last_project_dir, ec)) {
+            wd = std::filesystem::path(loaded.last_project_dir);
+        } else {
+            wd = std::filesystem::current_path(ec);
+        }
+
+        return new DcHandle(std::move(cfg_path), std::move(loaded), std::move(wd));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+DUSTCODE_API void dc_destroy(DcHandle* handle) {
+    delete handle;
+}
+
+DUSTCODE_API void dc_set_event_callback(DcHandle* handle, DcEventCallback callback, void* userdata) {
+    if (!handle) return;
+    std::lock_guard<std::mutex> lock(handle->cb_mutex);
+    handle->event_cb = callback;
+    handle->event_userdata = userdata;
+}
+
+DUSTCODE_API char* dc_call_json(DcHandle* handle, const char* command_json_utf8) {
+    if (!handle) {
+        Json err = Json::object();
+        err.set("ok", false);
+        err.set("error", "Null handle");
+        return alloc_utf8(err.dump());
+    }
+    try {
+        std::string parse_err;
+        auto parsed = Json::parse(command_json_utf8 ? std::string_view(command_json_utf8) : std::string_view(""),
+                                  &parse_err);
+        if (!parsed || !parsed->is_object()) {
+            Json err = Json::object();
+            err.set("ok", false);
+            err.set("error", "Invalid command JSON: " + parse_err);
+            return alloc_utf8(err.dump());
+        }
+        Json resp = handle->handle_command(*parsed);
+        return alloc_utf8(resp.dump());
+    } catch (const std::exception& ex) {
+        Json err = Json::object();
+        err.set("ok", false);
+        err.set("error", std::string("Native exception: ") + ex.what());
+        return alloc_utf8(err.dump());
+    } catch (...) {
+        Json err = Json::object();
+        err.set("ok", false);
+        err.set("error", "Unknown native exception");
+        return alloc_utf8(err.dump());
+    }
+}
+
+DUSTCODE_API void dc_free_string(char* str) {
+    delete[] str;
+}
+
+}  // extern "C"

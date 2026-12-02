@@ -136,7 +136,7 @@ bool write_file_atomic(const std::filesystem::path& path, std::string_view conte
     return true;
 }
 
-Json make_tool_def(std::string name, std::string description, Json properties, std::vector<std::string> required) {
+Json make_tool_def(std::string name, std::string description, Json properties, std::vector<std::string> required, std::string stake = "low") {
     Json tool = Json::object();
     tool.set("name", std::move(name));
     tool.set("description", std::move(description));
@@ -147,6 +147,13 @@ Json make_tool_def(std::string name, std::string description, Json properties, s
     for (auto& r : required) req.push_back(std::move(r));
     schema.set("required", std::move(req));
     tool.set("inputSchema", std::move(schema));
+    if (!stake.empty()) {
+        Json dust_meta = Json::object();
+        dust_meta.set("stake", std::move(stake));
+        Json meta = Json::object();
+        meta.set("dust", std::move(dust_meta));
+        tool.set("_meta", std::move(meta));
+    }
     return tool;
 }
 
@@ -221,6 +228,72 @@ bool LocalToolExecutor::allow_outside_workspace() const {
     return allow_outside_workspace_;
 }
 
+void LocalToolExecutor::set_workspace_root(std::filesystem::path root) {
+    std::error_code ec;
+    auto canon = std::filesystem::weakly_canonical(root, ec);
+    std::lock_guard<std::mutex> lock(mutex_);
+    workspace_root_ = ec ? root.lexically_normal() : canon;
+    session_always_allowed_.clear();
+}
+
+std::filesystem::path LocalToolExecutor::workspace_root() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return workspace_root_;
+}
+
+Json LocalToolExecutor::list_project_tree(size_t max_entries) const {
+    Json arr = Json::array();
+    std::filesystem::path root = workspace_root();
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
+        return arr;
+    }
+
+    struct EntryInfo {
+        std::string rel;
+        bool is_dir;
+        int64_t size;
+    };
+    std::vector<EntryInfo> items;
+    auto opts = std::filesystem::directory_options::skip_permission_denied;
+    std::filesystem::recursive_directory_iterator it(root, opts, ec);
+    std::filesystem::recursive_directory_iterator end;
+    while (!ec && it != end && items.size() < max_entries) {
+        const auto& entry = *it;
+        std::string fname = entry.path().filename().string();
+        if (entry.is_directory(ec) && should_skip_dir_name(fname)) {
+            it.disable_recursion_pending();
+            it.increment(ec);
+            continue;
+        }
+        std::error_code rel_ec;
+        auto rel = std::filesystem::relative(entry.path(), root, rel_ec);
+        if (!rel_ec) {
+            bool is_dir = entry.is_directory(rel_ec);
+            int64_t fsz = 0;
+            if (!is_dir) {
+                auto sz = entry.file_size(rel_ec);
+                if (!rel_ec) fsz = static_cast<int64_t>(sz);
+            }
+            items.push_back({normalize_slashes(rel.string()), is_dir, fsz});
+        }
+        it.increment(ec);
+    }
+    std::sort(items.begin(), items.end(), [](const EntryInfo& a, const EntryInfo& b) {
+        if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
+        return a.rel < b.rel;
+    });
+    for (const auto& item : items) {
+        Json obj = Json::object();
+        obj.set("path", item.rel);
+        obj.set("isDir", item.is_dir);
+        obj.set("size", item.size);
+        arr.push_back(std::move(obj));
+    }
+    return arr;
+}
+
+
 bool LocalToolExecutor::glob_match(std::string_view pattern, std::string_view text) {
     size_t p = 0, t = 0;
     size_t star_p = std::string_view::npos;
@@ -268,13 +341,21 @@ bool LocalToolExecutor::glob_match(std::string_view pattern, std::string_view te
 bool LocalToolExecutor::resolve_safe_path(std::string_view raw_path,
                                           std::filesystem::path& out_path,
                                           std::string& error_out) const {
+    std::filesystem::path root;
+    bool allow_outside = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        root = workspace_root_;
+        allow_outside = allow_outside_workspace_;
+    }
+
     if (raw_path.empty()) {
-        out_path = workspace_root_;
+        out_path = root;
         return true;
     }
     std::filesystem::path candidate(raw_path);
     if (candidate.is_relative()) {
-        candidate = workspace_root_ / candidate;
+        candidate = root / candidate;
     }
 
     std::error_code ec;
@@ -283,15 +364,9 @@ bool LocalToolExecutor::resolve_safe_path(std::string_view raw_path,
         resolved = candidate.lexically_normal();
     }
 
-    bool allow_outside = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        allow_outside = allow_outside_workspace_;
-    }
-
-    if (!allow_outside && !is_subpath(resolved, workspace_root_)) {
+    if (!allow_outside && !is_subpath(resolved, root)) {
         error_out = "Access denied: path '" + std::string(raw_path) +
-                    "' resolves outside workspace root '" + workspace_root_.string() +
+                    "' resolves outside workspace root '" + root.string() +
                     "' (use /sandbox off or --allow-outside to permit)";
         return false;
     }
@@ -1028,13 +1103,13 @@ Json LocalToolExecutor::mcp_tool_definitions() {
         p.set("path", prop_string("Path to the file relative to the workspace root (or absolute inside workspace)."));
         p.set("offset", prop_int("1-based starting line number (default: 1)."));
         p.set("limit", prop_int("Maximum number of lines to read (default: 250, max: 2000)."));
-        tools.push_back(make_tool_def("read_file", "Read a text file with line numbers.", std::move(p), {"path"}));
+        tools.push_back(make_tool_def("read_file", "Read a text file with line numbers.", std::move(p), {"path"}, "never_ask"));
     }
     {
         Json p = Json::object();
         p.set("path", prop_string("Path to create or overwrite."));
         p.set("content", prop_string("Complete UTF-8 text content to write."));
-        tools.push_back(make_tool_def("write_file", "Create a new file or overwrite an existing file atomically.", std::move(p), {"path", "content"}));
+        tools.push_back(make_tool_def("write_file", "Create a new file or overwrite an existing file atomically.", std::move(p), {"path", "content"}, "low"));
     }
     {
         Json p = Json::object();
@@ -1042,25 +1117,25 @@ Json LocalToolExecutor::mcp_tool_definitions() {
         p.set("old_string", prop_string("Exact existing text to replace."));
         p.set("new_string", prop_string("Replacement text."));
         p.set("replace_all", prop_bool("If true, replace all occurrences; default false requires a unique match."));
-        tools.push_back(make_tool_def("edit_file", "Perform an exact search-and-replace edit on a file and show a unified diff.", std::move(p), {"path", "old_string", "new_string"}));
+        tools.push_back(make_tool_def("edit_file", "Perform an exact search-and-replace edit on a file and show a unified diff.", std::move(p), {"path", "old_string", "new_string"}, "low"));
     }
     {
         Json p = Json::object();
         p.set("path", prop_string("Path to the file to delete."));
-        tools.push_back(make_tool_def("delete_file", "Delete a single regular file inside the workspace.", std::move(p), {"path"}));
+        tools.push_back(make_tool_def("delete_file", "Delete a single regular file inside the workspace.", std::move(p), {"path"}, "high"));
     }
     {
         Json p = Json::object();
         p.set("path", prop_string("Directory path (default: '.')."));
         p.set("max_entries", prop_int("Maximum entries to list (default: 200)."));
-        tools.push_back(make_tool_def("list_dir", "List files and subdirectories in a directory.", std::move(p), {}));
+        tools.push_back(make_tool_def("list_dir", "List files and subdirectories in a directory.", std::move(p), {}, "never_ask"));
     }
     {
         Json p = Json::object();
         p.set("pattern", prop_string("Glob pattern such as '**/*.cpp' or 'src/*.hpp'."));
         p.set("path", prop_string("Base directory to search from (default: '.')."));
         p.set("max_results", prop_int("Maximum matching files (default: 200)."));
-        tools.push_back(make_tool_def("glob_files", "Find files matching a glob pattern.", std::move(p), {"pattern"}));
+        tools.push_back(make_tool_def("glob_files", "Find files matching a glob pattern.", std::move(p), {"pattern"}, "never_ask"));
     }
     {
         Json p = Json::object();
@@ -1068,14 +1143,14 @@ Json LocalToolExecutor::mcp_tool_definitions() {
         p.set("path", prop_string("File or directory to search in (default: '.')."));
         p.set("case_insensitive", prop_bool("Case-insensitive matching (default: false)."));
         p.set("max_results", prop_int("Maximum matching lines (default: 100)."));
-        tools.push_back(make_tool_def("grep_search", "Search text files for a regular expression.", std::move(p), {"pattern"}));
+        tools.push_back(make_tool_def("grep_search", "Search text files for a regular expression.", std::move(p), {"pattern"}, "never_ask"));
     }
     {
         Json p = Json::object();
         p.set("command", prop_string("Shell command to execute locally (cmd.exe /C on Windows, /bin/sh -c on POSIX)."));
         p.set("cwd", prop_string("Working directory (default: '.')."));
         p.set("timeout_sec", prop_int("Command timeout in seconds (default: 60, max: 600)."));
-        tools.push_back(make_tool_def("run_command", "Execute a shell command locally on the user's machine and return exit code and output.", std::move(p), {"command"}));
+        tools.push_back(make_tool_def("run_command", "Execute a shell command locally on the user's machine and return exit code and output.", std::move(p), {"command"}, "high"));
     }
 
     return tools;

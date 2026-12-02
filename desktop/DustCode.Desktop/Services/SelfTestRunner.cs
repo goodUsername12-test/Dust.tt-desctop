@@ -1,0 +1,309 @@
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Windows.Threading;
+using DustCode.Desktop.Models;
+using DustCode.Desktop.Native;
+using DustCode.Desktop.ViewModels;
+using DustCode.Desktop.Views;
+
+namespace DustCode.Desktop.Services;
+
+public static class SelfTestRunner
+{
+    private static int _passed;
+    private static int _failed;
+
+    private static void Check(bool cond, string label)
+    {
+        if (cond)
+        {
+            _passed++;
+        }
+        else
+        {
+            _failed++;
+            Console.Error.WriteLine($"[SELFTEST FAIL] {label}");
+        }
+    }
+
+    private static int GetFreeTcpPort()
+    {
+        var l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        int port = ((IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        return port;
+    }
+
+    public static int RunAll()
+    {
+        _passed = 0;
+        _failed = 0;
+        Console.WriteLine("=== DustCode Desktop Standalone Self-Test ===");
+
+        // 1. Verify bundled C++20 native DLL loads cleanly (even when dustcode.exe is copied alone to an empty folder!)
+        string nativeVer = NativeBridge.GetVersion();
+        Console.WriteLine($"Native C++20 Core version: {nativeVer}");
+        Check(nativeVer == "2.0.0", "Native C++20 core version == 2.0.0");
+
+        // 2. Verify Dust model catalog completeness
+        var models = DustModelCatalog.CreateDefaultModels();
+        Check(models.Count >= 40, "ModelCatalog has >= 40 verified Dust models");
+        Check(models.Any(m => m.ProviderId == "auto"), "ModelCatalog includes Dust Auto tiers");
+        Check(models.Any(m => m.ProviderId == "anthropic"), "ModelCatalog includes Anthropic models");
+        Check(models.Any(m => m.ProviderId == "openai"), "ModelCatalog includes OpenAI models");
+        Check(models.Any(m => m.ProviderId == "google_ai_studio"), "ModelCatalog includes Google models");
+        Check(models.Any(m => m.ProviderId == "mistral"), "ModelCatalog includes Mistral models");
+        Check(models.Any(m => m.ProviderId == "xai"), "ModelCatalog includes xAI models");
+        Check(models.Any(m => m.ProviderId == "fireworks"), "ModelCatalog includes Fireworks open-weight models");
+
+        // 3. Full C# -> C++ P/Invoke -> DPAPI + WorkOS OAuth + Dust v1 API + ModelSelection + SSE + ValidateAction + Local Tools
+        string tmpDir = Path.Combine(Path.GetTempPath(), "dustcode_cs_selftest_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tmpDir);
+        string cfgPath = Path.Combine(tmpDir, "config.json");
+
+        int port = GetFreeTcpPort();
+        string baseUrl = $"http://127.0.0.1:{port}";
+        string lastCreateBody = "";
+        string lastValidateBody = "";
+        int pollCount = 0;
+
+        using var listener = new HttpListener();
+        listener.Prefixes.Add(baseUrl + "/");
+        listener.Start();
+
+        using var serverCts = new CancellationTokenSource();
+        Task serverTask = Task.Run(async () =>
+        {
+            const string jwt = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDAsInN1YiI6InVzcl8xIiwiaHR0cHM6Ly9kdXN0LnR0L3JlZ2lvbiI6InVzLWNlbnRyYWwxIn0.sig";
+            while (!serverCts.IsCancellationRequested)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync().WaitAsync(serverCts.Token); }
+                catch { break; }
+
+                string path = ctx.Request.Url?.AbsolutePath ?? "";
+                string method = ctx.Request.HttpMethod;
+                string body = "";
+                using (var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8))
+                {
+                    body = await sr.ReadToEndAsync();
+                }
+
+                byte[] payload;
+                if (method == "POST" && path == "/user_management/authorize/device")
+                {
+                    payload = Encoding.UTF8.GetBytes("{\"device_code\":\"dc_win_1\",\"user_code\":\"WIN-4242\",\"verification_uri\":\"https://auth.workos.test/device\",\"verification_uri_complete\":\"https://auth.workos.test/device?user_code=WIN-4242\",\"expires_in\":600,\"interval\":1}");
+                    ctx.Response.ContentType = "application/json";
+                    ctx.Response.StatusCode = 200;
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "POST" && path == "/user_management/authenticate")
+                {
+                    int p = Interlocked.Increment(ref pollCount);
+                    ctx.Response.ContentType = "application/json";
+                    if (p == 1)
+                    {
+                        ctx.Response.StatusCode = 400;
+                        payload = Encoding.UTF8.GetBytes("{\"error\":\"authorization_pending\"}");
+                    }
+                    else
+                    {
+                        ctx.Response.StatusCode = 200;
+                        payload = Encoding.UTF8.GetBytes($"{{\"access_token\":\"{jwt}\",\"refresh_token\":\"rt_win_1\",\"token_type\":\"Bearer\",\"expires_in\":3600}}");
+                    }
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path == "/api/v1/me")
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"user\":{\"sId\":\"u_win\",\"username\":\"kling\",\"email\":\"kling@test.dev\",\"fullName\":\"Kling Master\",\"selectedWorkspace\":\"w_win\",\"workspaces\":[{\"sId\":\"w_win\",\"name\":\"Kling Windows WS\",\"role\":\"admin\"}]}}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/assistant/agent_configurations"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"agentConfigurations\":[{\"sId\":\"dust\",\"name\":\"Dust\",\"description\":\"General agent\",\"status\":\"active\",\"scope\":\"global\",\"model\":{\"providerId\":\"anthropic\",\"modelId\":\"claude-sonnet-5-5\"}}]}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.EndsWith("/spaces"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"spaces\":[{\"sId\":\"spc_g\",\"name\":\"Company Data\",\"kind\":\"global\",\"isRestricted\":false}]}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/mcp_server_views"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"serverViews\":[{\"sId\":\"msv_1\",\"spaceId\":\"spc_g\",\"name\":\"GitHub\",\"serverType\":\"internal\",\"server\":{\"name\":\"github\",\"description\":\"GitHub MCP\",\"tools\":[{\"name\":\"list_issues\"}]}}]}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.EndsWith("/assistant/conversations"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"conversations\":[]}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "POST" && path.EndsWith("/mcp/register"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"serverId\":\"srv_win_mcp_1\",\"expiresAt\":\"2099-01-01T00:00:00Z\"}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "POST" && (path.EndsWith("/mcp/heartbeat") || path.EndsWith("/mcp/deregister") || path.EndsWith("/mcp/results")))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"success\":true}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.EndsWith("/mcp/requests"))
+                {
+                    ctx.Response.ContentType = "text/event-stream";
+                    payload = Encoding.UTF8.GetBytes(":connect\n\ndata: done\n\n");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "POST" && path.EndsWith("/assistant/conversations"))
+                {
+                    lastCreateBody = body;
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"conversation\":{\"sId\":\"conv_win_1\"},\"message\":{\"sId\":\"um_1\"}}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "POST" && path.Contains("/validate-action"))
+                {
+                    lastValidateBody = body;
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"success\":true}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/assistant/conversations/conv_win_1/events"))
+                {
+                    ctx.Response.ContentType = "text/event-stream";
+                    string sse = ":connect\n\n" +
+                                 "data: {\"eventId\":\"1\",\"data\":{\"type\":\"agent_message_new\",\"messageId\":\"am_1\"}}\n\n" +
+                                 "data: {\"eventId\":\"2\",\"data\":{\"type\":\"tool_approve_execution\",\"messageId\":\"am_1\",\"actionId\":\"act_1\",\"toolName\":\"github_search\",\"stake\":\"high\"}}\n\n" +
+                                 "data: {\"eventId\":\"3\",\"data\":{\"type\":\"generation_tokens\",\"classification\":\"tokens\",\"text\":\"Hello from Windows DustCode!\"}}\n\n" +
+                                 "data: {\"eventId\":\"4\",\"data\":{\"type\":\"agent_message_success\",\"message\":{\"sId\":\"am_1\",\"content\":\"Hello from Windows DustCode!\"}}}\n\n";
+                    payload = Encoding.UTF8.GetBytes(sse);
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else
+                {
+                    ctx.Response.StatusCode = 404;
+                    payload = Encoding.UTF8.GetBytes("{\"error\":{\"message\":\"Not found\"}}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                ctx.Response.OutputStream.Close();
+            }
+        });
+
+        try
+        {
+            using var bridge = new NativeBridge(cfgPath, tmpDir);
+
+            // Configure mock URLs
+            var rCfg = bridge.CallSync(new { cmd = "save_config", customApiUrl = baseUrl, workosBaseUrl = baseUrl });
+            Check(rCfg.GetProperty("ok").GetBoolean(), "save_config mock endpoints");
+
+            // WorkOS Device Flow start -> pending -> success
+            var rDev = bridge.CallSync(new { cmd = "oauth_start_device" });
+            Check(rDev.GetProperty("ok").GetBoolean() && rDev.GetProperty("userCode").GetString() == "WIN-4242", "oauth_start_device");
+            string dcode = rDev.GetProperty("deviceCode").GetString() ?? "";
+
+            var rPoll1 = bridge.CallSync(new { cmd = "oauth_poll_once", deviceCode = dcode });
+            Check(rPoll1.GetProperty("status").GetString() == "pending", "oauth_poll_once pending");
+
+            var rPoll2 = bridge.CallSync(new { cmd = "oauth_poll_once", deviceCode = dcode });
+            Check(rPoll2.GetProperty("status").GetString() == "success", "oauth_poll_once success");
+
+            // Verify real Windows DPAPI encryption on disk!
+            string rawDiskCfg = File.ReadAllText(cfgPath);
+            Check(rawDiskCfg.Contains("\"dpapi:"), "Config tokens encrypted with Windows DPAPI on disk");
+            Check(!rawDiskCfg.Contains("rt_win_1"), "Refresh token is NOT stored in plaintext on disk");
+
+            // /api/v1/me + agents + workspace tools
+            var rMe = bridge.CallSync(new { cmd = "fetch_me" });
+            Check(rMe.GetProperty("ok").GetBoolean() && rMe.GetProperty("workspaces").GetArrayLength() == 1, "fetch_me workspaces");
+
+            var rAgents = bridge.CallSync(new { cmd = "list_agents" });
+            Check(rAgents.GetProperty("ok").GetBoolean() && rAgents.GetProperty("agents").GetArrayLength() == 1, "list_agents");
+
+            var rTools = bridge.CallSync(new { cmd = "list_workspace_tools" });
+            Check(rTools.GetProperty("ok").GetBoolean() && rTools.GetProperty("tools").GetArrayLength() == 1, "list_workspace_tools");
+
+            // Local file write + read + command execution
+            var rWrite = bridge.CallSync(new { cmd = "local_write_file", path = "hello.txt", content = "win_ok\n" });
+            Check(rWrite.GetProperty("ok").GetBoolean(), "local_write_file");
+            var rRead = bridge.CallSync(new { cmd = "local_read_file", path = "hello.txt" });
+            Check(rRead.GetProperty("content").GetString()?.Contains("win_ok") == true, "local_read_file");
+            var rCmd = bridge.CallSync(new { cmd = "local_run_command", command = "echo dustcode_win_cmd_ok" });
+            Check(rCmd.GetProperty("ok").GetBoolean() && rCmd.GetProperty("output").GetString()?.Contains("dustcode_win_cmd_ok") == true, "local_run_command");
+
+            // Streaming turn with modelSelection + interactive server approval
+            bridge.CallSync(new { cmd = "set_session", agentSid = "dust", agentName = "Dust", modelProvider = "anthropic", modelId = "claude-sonnet-5-5", reasoningEffort = "high" });
+            bridge.CallSync(new { cmd = "set_approval_mode", mode = "suggest" });
+
+            using var doneEvent = new ManualResetEventSlim(false);
+            string streamedTokens = "";
+            bool turnOk = false;
+
+            bridge.NativeEventReceived += ev =>
+            {
+                string kind = ev.TryGetProperty("event", out var k) ? (k.GetString() ?? "") : "";
+                if (kind == "token" && ev.TryGetProperty("text", out var t))
+                {
+                    streamedTokens += t.GetString();
+                }
+                else if (kind == "server_approval_request" && ev.TryGetProperty("requestId", out var rid))
+                {
+                    bridge.CallSync(new { cmd = "respond_server_approval", requestId = rid.GetString(), decision = "approved" });
+                }
+                else if (kind == "turn_finished")
+                {
+                    turnOk = ev.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
+                    doneEvent.Set();
+                }
+            };
+
+            var rSend = bridge.CallSync(new { cmd = "send_turn_async", message = "Hello Windows test" });
+            Check(rSend.GetProperty("ok").GetBoolean(), "send_turn_async started");
+            Check(doneEvent.Wait(TimeSpan.FromSeconds(10)), "turn_finished received within 10s");
+            Check(turnOk, "turn_finished ok=true");
+            Check(streamedTokens.Contains("Hello from Windows DustCode!"), "SSE streamed tokens received across C++->C# boundary");
+            Check(lastCreateBody.Contains("claude-sonnet-5-5"), "modelSelection sent to Dust API");
+            Check(lastValidateBody.Contains("\"approved\":\"approved\""), "validate-action sent exact Dust string enum 'approved'");
+
+            // 4. Verify WPF XAML resources, App, MainViewModel, MainWindow, and LoginDialog instantiate without any XAML/binding exceptions!
+            try
+            {
+                var app = System.Windows.Application.Current as App ?? new App();
+                app.InitializeComponent();
+                var vm = new MainViewModel(bridge, Dispatcher.CurrentDispatcher);
+                Check(vm.Models.Count >= 40, "MainViewModel instantiated with full Dust model catalog");
+                var loginDlg = new LoginDialog(bridge);
+                Check(loginDlg != null, "LoginDialog XAML instantiated cleanly");
+                loginDlg?.Close();
+                var mainWin = new MainWindow(tmpDir, bridge);
+                Check(mainWin != null, "MainWindow XAML instantiated cleanly");
+                mainWin?.Close();
+            }
+            catch (Exception ex)
+            {
+                Check(false, "WPF XAML / ViewModel instantiation threw: " + ex);
+            }
+        }
+        finally
+        {
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { serverTask.Wait(1000); } catch { }
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+
+        Console.WriteLine($"DustCode Desktop Self-Test Summary: {_passed} passed, {_failed} failed.");
+        return _failed == 0 ? 0 : 1;
+    }
+}

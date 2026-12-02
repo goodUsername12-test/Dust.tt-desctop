@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -20,20 +21,31 @@ enum class ApprovalMode {
 
 struct AppConfig {
     std::string workspace_id;
-    std::string access_token;  // API key (sk-...) or OAuth personal access token
+    std::string workspace_name;
+    std::string access_token;   // API key (sk-...) or WorkOS OAuth access token
+    std::string refresh_token;  // WorkOS OAuth refresh token (encrypted at rest with DPAPI on Windows)
+    int64_t token_expires_at = 0;  // Unix timestamp (seconds) from JWT exp claim
     AuthMode auth_mode = AuthMode::ApiKey;
-    std::string region = "us";  // "us" (https://dust.tt) or "eu" (https://eu.dust.tt)
+    std::string region = "us";  // "us" / "us-central1" (https://dust.tt) or "eu" / "europe-west1" (https://eu.dust.tt)
     std::string custom_api_url;  // Optional override (e.g. http://127.0.0.1:8080 for testing)
+    std::string workos_base_url; // Optional override for WorkOS OAuth tests (default: https://api.workos.com)
     std::string default_agent_id = "dust";
     std::string default_agent_name = "Dust";
+    std::string default_model_provider;   // Empty = Agent default
+    std::string default_model_id;         // Empty = Agent default
+    std::string default_reasoning_effort; // Empty = Default; else none/minimal/low/medium/high/xhigh/maximal
     std::string username;
+    std::string user_email;
+    std::string user_full_name;
     std::string timezone = "UTC";
+    std::string last_project_dir;
     ApprovalMode approval_mode = ApprovalMode::Suggest;
     int max_tool_rounds = 20;
     int command_timeout_sec = 60;
     bool allow_outside_workspace = false;
 
     std::string api_base_url() const;
+    std::string effective_workos_base_url() const;
     bool has_credentials() const noexcept { return !workspace_id.empty() && !access_token.empty(); }
 };
 

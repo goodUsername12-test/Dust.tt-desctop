@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>dustcode</AssemblyName>
+    <RootNamespace>DustCode.Desktop</RootNamespace>
+    <StartupObject>DustCode.Desktop.Program</StartupObject>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+    <ApplicationIcon>..\..\resources\dustcode.ico</ApplicationIcon>
+    <ApplicationManifest>..\..\resources\dustcode.manifest</ApplicationManifest>
+    <Version>2.0.0</Version>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.0.0.0</FileVersion>
+    <Product>DustCode Desktop</Product>
+    <Company>DustCode</Company>
+    <Description>DustCode Desktop - Native C++20 and C# Coding Agent for Dust.tt</Description>
+    <PlatformTarget>x64</PlatformTarget>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="..\..\resources\dustcode.ico" Link="Assets\dustcode.ico" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(NativeDllPath)' != '' and Exists('$(NativeDllPath)')">
+    <Content Include="$(NativeDllPath)" Link="dustcode_native.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+</Project>

@@ -5,12 +5,42 @@
 #include "dustcode/json.hpp"
 
 #include <atomic>
+#include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace dustcode {
+
+struct ModelSelection {
+    std::string provider_id;       // e.g. "anthropic", "openai", "google_ai_studio", "auto", "auto_fast", "auto_complex"
+    std::string model_id;          // e.g. "claude-sonnet-5-5", "gpt-6-sol", "auto"
+    std::string reasoning_effort;  // Optional: "none", "minimal", "low", "medium", "high", "xhigh", "maximal"
+
+    bool is_set() const noexcept { return !provider_id.empty() && !model_id.empty(); }
+    Json to_json() const;
+};
+
+struct WorkspaceInfo {
+    std::string sid;
+    std::string name;
+    std::string role;
+};
+
+struct UserProfile {
+    std::string sid;
+    std::string username;
+    std::string email;
+    std::string first_name;
+    std::string last_name;
+    std::string full_name;
+    std::string image;
+    std::string selected_workspace;
+    std::vector<WorkspaceInfo> workspaces;
+};
 
 struct AgentInfo {
     std::string sid;
@@ -20,6 +50,90 @@ struct AgentInfo {
     std::string scope;
     std::string provider_id;
     std::string model_id;
+    std::string picture_url;
+    bool user_favorite = false;
+};
+
+struct ConversationSummary {
+    std::string sid;
+    std::string title;
+    std::string visibility;
+    std::string space_id;
+    int64_t created = 0;
+    int64_t updated = 0;
+};
+
+struct ConversationMessageRecord {
+    std::string sid;
+    std::string type;  // "user_message" or "agent_message" or "content_fragment"
+    std::string author_name;
+    std::string agent_sid;
+    std::string content;
+    std::string status;
+    int64_t created = 0;
+    std::vector<std::string> tool_summaries;
+};
+
+struct SpaceInfo {
+    std::string sid;
+    std::string name;
+    std::string kind;  // "system", "global", "regular", "project", "public"
+    bool is_restricted = false;
+};
+
+struct McpToolBrief {
+    std::string name;
+    std::string description;
+    bool read_only = false;
+};
+
+struct McpServerViewInfo {
+    std::string sid;
+    std::string space_id;
+    std::string name;
+    std::string description;
+    std::string server_type;  // "internal" or "remote"
+    std::string server_name;
+    std::string icon;
+    std::string auth_provider;
+    std::vector<McpToolBrief> tools;
+};
+
+struct SkillInfo {
+    std::string sid;
+    std::string name;
+    std::string description;
+    std::string status;
+    std::string availability;
+};
+
+struct UploadedFileInfo {
+    std::string sid;
+    std::string filename;
+    std::string content_type;
+    std::string upload_url;
+    int64_t size = 0;
+};
+
+struct UserQuestionOption {
+    std::string label;
+    std::string description;
+};
+
+struct UserQuestionPayload {
+    std::string question;
+    std::string context;
+    bool multi_select = false;
+    std::vector<UserQuestionOption> options;
+};
+
+struct PersonalAuthErrorInfo {
+    std::string mcp_server_id;
+    std::string mcp_server_display_name;
+    std::string provider;
+    std::string scope;
+    std::string tool_name;
+    std::string message;
 };
 
 struct ConversationRef {
@@ -36,8 +150,16 @@ struct DustStreamEvent {
     std::string message_id;
     std::string action_id;
     std::string action_name;
+    std::string action_server_name;
+    std::string action_stake;
+    std::string action_display_label;
+    std::string action_inputs_json;
+    std::string action_output_summary;
+    std::string conversation_title;
     std::string error_code;
     std::string error_message;
+    std::optional<UserQuestionPayload> question;
+    std::optional<PersonalAuthErrorInfo> personal_auth;
     Json raw_data;
 };
 
@@ -58,29 +180,49 @@ struct DustApiResult {
 
 class DustApiClient {
 public:
+    using TokenRefreshCallback = std::function<void(const AppConfig& updated_config)>;
+
     explicit DustApiClient(AppConfig config);
 
-    void update_config(const AppConfig& config) { config_ = config; }
-    const AppConfig& config() const noexcept { return config_; }
+    void update_config(const AppConfig& config);
+    AppConfig config() const;
+    void set_token_refresh_callback(TokenRefreshCallback cb);
+
+    // Ensure OAuth access token is valid (refreshes silently if expiring within 30s).
+    bool ensure_fresh_token(std::string* error_out = nullptr) const;
+    bool force_refresh_token(std::string* error_out = nullptr) const;
+
+    // User & Workspaces (OAuth personal token)
+    DustApiResult get_me(UserProfile& out_user) const;
 
     // Agents
-    DustApiResult list_agents(std::vector<AgentInfo>& out_agents, const std::string& view = "all") const;
+    DustApiResult list_agents(std::vector<AgentInfo>& out_agents, const std::string& view = "list") const;
 
     // Conversations & Messages
+    DustApiResult list_conversations(std::vector<ConversationSummary>& out_convs) const;
+    DustApiResult get_conversation(const std::string& conversation_id,
+                                   std::string& out_title,
+                                   std::vector<ConversationMessageRecord>& out_messages) const;
+    DustApiResult update_conversation_title(const std::string& conversation_id,
+                                            const std::string& title) const;
+
     DustApiResult create_conversation(const std::string& content,
                                       const std::string& agent_sid,
                                       const std::vector<std::string>& client_mcp_server_ids,
                                       ConversationRef& out_ref,
-                                      const std::string& title = "") const;
+                                      const std::string& title = "",
+                                      const std::optional<ModelSelection>& model_selection = std::nullopt,
+                                      const std::string& space_id = "",
+                                      const std::vector<UploadedFileInfo>& attachments = {}) const;
 
     DustApiResult post_message(const std::string& conversation_id,
                                const std::string& content,
                                const std::string& agent_sid,
                                const std::vector<std::string>& client_mcp_server_ids,
-                               ConversationRef& out_ref) const;
+                               ConversationRef& out_ref,
+                               const std::optional<ModelSelection>& model_selection = std::nullopt) const;
 
-    // Stream SSE events for a conversation (returns when on_event returns false, stream finishes, or cancelled).
-    // Automatically reconnects with lastEventId if server emits `data: done` while callback wants more events.
+    // Stream SSE events for a conversation
     DustApiResult stream_conversation_events(const std::string& conversation_id,
                                              std::string& last_event_id,
                                              const std::function<bool(const DustStreamEvent&)>& on_event,
@@ -88,16 +230,45 @@ public:
                                              int max_reconnects = 8) const;
 
     // Approve/reject a pending server-side or client-side action in a conversation
+    // Sends exact verified Dust.tt values: "approved", "rejected", or "always_approved"
     DustApiResult validate_action(const std::string& conversation_id,
                                   const std::string& message_id,
                                   const std::string& action_id,
                                   bool approved) const;
+    DustApiResult validate_action_decision(const std::string& conversation_id,
+                                           const std::string& message_id,
+                                           const std::string& action_id,
+                                           const std::string& decision) const;
+
+    // Answer an interactive ask_user_question tool call
+    DustApiResult answer_user_question(const std::string& conversation_id,
+                                       const std::string& message_id,
+                                       const std::string& action_id,
+                                       const std::vector<int>& selected_options,
+                                       const std::string& custom_response = "") const;
+
+    // Retry a failed or blocked agent message
+    DustApiResult retry_message(const std::string& conversation_id,
+                                const std::string& message_id,
+                                bool blocked_only = false) const;
 
     // Cancel running agent message generation
     DustApiResult cancel_messages(const std::string& conversation_id,
                                   const std::vector<std::string>& message_ids) const;
 
-    // Native Client-Side MCP endpoints (OAuth Personal Access Token)
+    // Spaces / Pods, Workspace Tools (MCP Server Views), Skills, Files
+    DustApiResult list_spaces(std::vector<SpaceInfo>& out_spaces, bool include_projects = true) const;
+    DustApiResult list_mcp_server_views(const std::string& space_id,
+                                        std::vector<McpServerViewInfo>& out_views,
+                                        bool include_auto = true) const;
+    DustApiResult list_skills(std::vector<SkillInfo>& out_skills) const;
+    DustApiResult list_pod_files(const std::string& pod_id, std::vector<std::string>& out_files) const;
+    DustApiResult upload_file(const std::filesystem::path& file_path,
+                              const std::string& content_type,
+                              UploadedFileInfo& out_info,
+                              const std::string& conversation_id = "") const;
+
+    // Native Client-Side MCP endpoints (OAuth User Access Token)
     McpRegistration mcp_register(const std::string& server_name) const;
     DustApiResult mcp_heartbeat(const std::string& server_id) const;
     DustApiResult mcp_deregister(const std::string& server_id) const;
@@ -110,10 +281,15 @@ public:
 private:
     HttpRequest make_request(const std::string& method, const std::string& path,
                              const std::string& body = "") const;
+    HttpResponse execute_with_auth_retry(const std::string& method,
+                                         const std::string& path,
+                                         const std::string& body = "") const;
     Json build_context(const std::vector<std::string>& client_mcp_server_ids) const;
     std::string extract_api_error(const HttpResponse& resp) const;
 
-    AppConfig config_;
+    mutable std::mutex config_mutex_;
+    mutable AppConfig config_;
+    TokenRefreshCallback token_refresh_cb_;
     HttpClient http_;
 };
 

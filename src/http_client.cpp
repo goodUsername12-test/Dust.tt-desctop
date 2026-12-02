@@ -943,6 +943,32 @@ std::string url_encode(std::string_view value) {
     return out;
 }
 
+
+std::string build_multipart_file_body(std::string_view field_name,
+                                      std::string_view filename,
+                                      std::string_view content_type,
+                                      std::string_view file_bytes,
+                                      std::string& boundary_out) {
+    boundary_out = "----DustCodeMultipartBoundary7f9a3c2e1b";
+    while (file_bytes.find(boundary_out) != std::string_view::npos) {
+        boundary_out += "X";
+    }
+    std::string clean_name(filename);
+    for (char& ch : clean_name) {
+        if (ch == '"' || ch == '\r' || ch == '\n') ch = '_';
+    }
+    std::string body;
+    body.reserve(file_bytes.size() + 256);
+    body += "--" + boundary_out + "\r\n";
+    body += "Content-Disposition: form-data; name=\"" + std::string(field_name) +
+            "\"; filename=\"" + clean_name + "\"\r\n";
+    body += "Content-Type: " + (content_type.empty() ? std::string("application/octet-stream")
+                                                     : std::string(content_type)) + "\r\n\r\n";
+    body.append(file_bytes.data(), file_bytes.size());
+    body += "\r\n--" + boundary_out + "--\r\n";
+    return body;
+}
+
 HttpResponse HttpClient::request(const HttpRequest& req) const {
 #ifdef _WIN32
     return winhttp_execute(req, nullptr);

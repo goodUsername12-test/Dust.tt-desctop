@@ -20,6 +20,11 @@ struct ParsedUrl {
 
 std::optional<ParsedUrl> parse_url(std::string_view url);
 std::string url_encode(std::string_view value);
+std::string build_multipart_file_body(std::string_view field_name,
+                                      std::string_view filename,
+                                      std::string_view content_type,
+                                      std::string_view file_bytes,
+                                      std::string& boundary_out);
 
 struct HttpRequest {
     std::string method = "GET";
