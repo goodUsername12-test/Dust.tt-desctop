@@ -1,5 +1,7 @@
 #include "dustcode/tool_loop.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <sstream>
 
 namespace dustcode {
@@ -7,6 +9,26 @@ namespace {
 
 constexpr const char* kOpenTag = "<dustcode_tool>";
 constexpr const char* kCloseTag = "</dustcode_tool>";
+
+std::string to_lower_ascii_str(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return s;
+}
+
+bool is_local_mcp_server_action(const DustStreamEvent& ev, const std::string& our_server_id) {
+    if (!our_server_id.empty() && ev.action_server_id == our_server_id) {
+        return true;
+    }
+    if (ev.action_server_id.rfind("mcp-client-side:", 0) == 0) {
+        return true;
+    }
+    std::string sname = to_lower_ascii_str(ev.action_server_name);
+    if (sname.find("dustcode") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
 
 }  // namespace
 
@@ -82,7 +104,8 @@ AgentSession::~AgentSession() {
 
 void AgentSession::start_bridge(std::string* mode_note_out,
                                 McpBridge::LogCallback log_cb,
-                                McpBridge::ToolActivityCallback tool_cb) {
+                                McpBridge::ToolActivityCallback tool_cb,
+                                McpBridge::StatusCallback status_cb) {
     stop_bridge();
 
     if (api_.config().auth_mode == AuthMode::OAuthToken) {
@@ -90,16 +113,24 @@ void AgentSession::start_bridge(std::string* mode_note_out,
         if (tool_cb) {
             mcp_bridge_->set_tool_activity_callback(std::move(tool_cb));
         }
+        if (status_cb) {
+            mcp_bridge_->set_status_callback(std::move(status_cb));
+        }
         std::string err;
         if (mcp_bridge_->start("dustcode-desktop", 90, &err)) {
             if (mode_note_out) {
-                *mode_note_out = "Native Client-Side MCP active (serverId=" + mcp_bridge_->server_id() + ")";
+                McpDiagnostics d = mcp_bridge_->diagnostics();
+                if (d.sse_connected) {
+                    *mode_note_out = "MCP SSE Listening (serverId=" + d.server_id + ", hybrid fallback armed until Dust handshake)";
+                } else {
+                    *mode_note_out = "MCP Registered (serverId=" + d.server_id + ", connecting SSE...)";
+                }
             }
             return;
         }
         mcp_bridge_.reset();
         if (mode_note_out) {
-            *mode_note_out = "Native MCP unavailable (" + err + "); using Autonomous Local Tool Bridge";
+            *mode_note_out = "Native MCP unavailable (" + err + "); Autonomous Local Tool Bridge active";
         }
         return;
     }
@@ -124,6 +155,13 @@ std::string AgentSession::mcp_server_id() const {
     return mcp_bridge_ ? mcp_bridge_->server_id() : "";
 }
 
+McpDiagnostics AgentSession::mcp_diagnostics() const {
+    if (mcp_bridge_) return mcp_bridge_->diagnostics();
+    McpDiagnostics d;
+    d.state = "disconnected";
+    return d;
+}
+
 void AgentSession::set_agent(std::string agent_sid, std::string agent_name) {
     agent_sid_ = std::move(agent_sid);
     agent_name_ = std::move(agent_name);
@@ -145,6 +183,7 @@ void AgentSession::set_conversation_id(std::string cid, const std::vector<std::s
         if (!id.empty()) completed_message_ids_.insert(id);
     }
     fallback_preamble_sent_ = false;
+    last_preamble_signature_.clear();
 }
 
 void AgentSession::reset_conversation() {
@@ -152,6 +191,7 @@ void AgentSession::reset_conversation() {
     last_event_id_.clear();
     completed_message_ids_.clear();
     fallback_preamble_sent_ = false;
+    last_preamble_signature_.clear();
 }
 
 TurnResult AgentSession::send_turn(const std::string& user_message,
@@ -160,15 +200,30 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                                    const std::vector<UploadedFileInfo>& attachments) {
     TurnResult result;
     const bool native_mcp = is_native_mcp_active();
+    const bool mcp_tools_confirmed = native_mcp && mcp_bridge_->has_served_tools_list();
+    std::string local_mcp_sid = native_mcp ? mcp_bridge_->server_id() : "";
     std::vector<std::string> mcp_ids;
-    if (native_mcp) {
-        mcp_ids.push_back(mcp_bridge_->server_id());
+    if (!local_mcp_sid.empty()) {
+        mcp_ids.push_back(local_mcp_sid);
     }
 
+    // Build a workspace+scope signature so if the user switches folder or access scope
+    // mid-conversation, the agent is immediately notified of the new local PC environment.
+    std::string current_sig = tools_.workspace_root().string() + "|" +
+                              filesystem_scope_to_string(tools_.filesystem_scope()) + "|" +
+                              approval_mode_to_string(tools_.approval_mode());
+
     std::string outgoing = user_message;
-    if (!native_mcp && !fallback_preamble_sent_) {
-        outgoing = tools_.build_fallback_tool_prompt() + "User request:\n" + user_message;
+    // Keep hybrid local-PC instructions armed whenever native MCP has NOT yet confirmed
+    // `tools/list` on this session, OR whenever the user changed project folder / access scope.
+    if (!mcp_tools_confirmed && (!fallback_preamble_sent_ || last_preamble_signature_ != current_sig)) {
+        outgoing = tools_.build_fallback_tool_prompt(native_mcp) + "User request:\n" + user_message;
         fallback_preamble_sent_ = true;
+        last_preamble_signature_ = current_sig;
+    } else if (mcp_tools_confirmed && !last_preamble_signature_.empty() && last_preamble_signature_ != current_sig) {
+        outgoing = "[DustCode Local PC Context Updated: workspace=" + tools_.workspace_root().string() +
+                   ", scope=" + tools_.describe_access_scope() + "]\n\n" + user_message;
+        last_preamble_signature_ = current_sig;
     }
 
     const int max_rounds = api_.config().max_tool_rounds;
@@ -177,6 +232,13 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
             result.cancelled = true;
             result.error = "Cancelled by user";
             return result;
+        }
+
+        // Refresh MCP server ID on every round in case heartbeat/SSE re-registered it
+        if (is_native_mcp_active()) {
+            local_mcp_sid = mcp_bridge_->server_id();
+            mcp_ids.clear();
+            if (!local_mcp_sid.empty()) mcp_ids.push_back(local_mcp_sid);
         }
 
         ConversationRef ref;
@@ -255,7 +317,7 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                 std::string label = !ev.action_display_label.empty()
                                         ? ev.action_display_label
                                         : (ev.action_name.empty() ? "workspace tool" : ev.action_name);
-                if (cb.on_status) cb.on_status("Running Dust tool: " + label);
+                if (cb.on_status) cb.on_status("Running tool: " + label);
                 if (cb.on_server_tool_event) {
                     cb.on_server_tool_event(ev.type, ev.action_name, ev.action_server_name,
                                             !ev.action_display_label.empty() ? ev.action_display_label : ev.action_inputs_json);
@@ -267,7 +329,14 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                 std::string aid = ev.action_id;
                 std::string aname = ev.action_name.empty() ? "Dust workspace action" : ev.action_name;
                 std::string decision = "rejected";
-                if (ev.action_stake == "never_ask" || tools_.approval_mode() == ApprovalMode::FullAuto) {
+
+                // For OUR OWN local Client-Side MCP server, immediately approve Dust's cloud-side
+                // gate so the tool dispatches cleanly to our PC, where LocalToolExecutor enforces
+                // the user's exact coding mode (Read-Only / Suggest / Auto-Edit / Full-Auto) with
+                // a single clean diff approval card and zero double-prompts!
+                if (is_local_mcp_server_action(ev, local_mcp_sid) ||
+                    ev.action_stake == "never_ask" ||
+                    tools_.approval_mode() == ApprovalMode::FullAuto) {
                     decision = "approved";
                 } else if (cb.on_approve_server_action_ex) {
                     ServerActionApprovalInfo info;
@@ -282,10 +351,15 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                 } else if (cb.on_approve_server_action) {
                     decision = cb.on_approve_server_action(aname, aid) ? "approved" : "rejected";
                 }
+
                 if (!mid.empty() && !aid.empty()) {
                     DustApiResult val = api_.validate_action_decision(conversation_id_, mid, aid, decision);
                     if (cb.on_status) {
-                        cb.on_status((decision == "rejected" ? "Rejected Dust tool: " : "Approved Dust tool: ") + aname);
+                        if (is_local_mcp_server_action(ev, local_mcp_sid)) {
+                            cb.on_status("Dispatching local tool: " + aname);
+                        } else {
+                            cb.on_status((decision == "rejected" ? "Rejected Dust tool: " : "Approved Dust tool: ") + aname);
+                        }
                         if (!val.ok) cb.on_status("Warning: validate-action failed: " + val.error);
                     }
                 }
@@ -326,7 +400,7 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
             }
             if (ev.type == "agent_action_success") {
                 std::string label = ev.action_name.empty() ? "tool" : ev.action_name;
-                if (cb.on_status) cb.on_status("Completed Dust tool: " + label);
+                if (cb.on_status) cb.on_status("Completed tool: " + label);
                 if (cb.on_server_tool_event) {
                     cb.on_server_tool_event("agent_action_success", label, ev.action_server_name, "completed");
                 }
@@ -363,15 +437,12 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
             return true;
         };
 
-        // Primary Dust.tt streaming endpoint: message-level events (/messages/{agentMessageId}/events),
-        // which carries generation_tokens, chain_of_thought, tool_params, tool_approve_execution, and agent_message_success.
         DustApiResult ev_res;
         if (!active_agent_msg_id.empty()) {
             std::string msg_cursor;
             ev_res = api_.stream_agent_message_events(
                 conversation_id_, active_agent_msg_id, msg_cursor, event_handler, cancel_flag, 10);
             if (!ev_res.ok && ev_res.status_code == 404 && !terminal_reached) {
-                // Fallback for mock or legacy servers that only serve conversation-level SSE
                 ev_res = api_.stream_conversation_events(
                     conversation_id_, last_event_id_, event_handler, cancel_flag, 8);
             }
@@ -403,7 +474,6 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
             return result;
         }
 
-        // Safety net: if the agent completed before SSE attached, read its final content from GET conversation
         if (streamed_text.empty() && !active_agent_msg_id.empty()) {
             std::string conv_title;
             std::vector<ConversationMessageRecord> conv_msgs;
@@ -421,11 +491,9 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
         result.conversation_id = conversation_id_;
         result.final_text = streamed_text;
 
-        if (native_mcp) {
-            result.ok = !result.cancelled;
-            return result;
-        }
-
+        // Always inspect for fallback `<dustcode_tool>` calls:
+        // - If Native MCP handled all local actions, `calls` is empty -> turn finishes immediately.
+        // - If Native MCP was not invoked by Dust (or API-key mode), execute them locally and loop!
         auto calls = extract_fallback_tool_calls(streamed_text);
         if (calls.empty()) {
             result.ok = !result.cancelled;

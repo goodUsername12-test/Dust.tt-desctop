@@ -144,6 +144,7 @@ public:
     std::atomic<int> mcp_heartbeat_calls{0};
     std::atomic<int> mcp_deregister_calls{0};
     std::atomic<int> mcp_results_calls{0};
+    std::atomic<bool> reject_system_space_kind{false};
     std::mutex data_mutex;
     std::vector<Json> mcp_results_received;
     std::string mcp_target_file_to_read;
@@ -152,7 +153,11 @@ private:
     static void send_all(SocketType fd, std::string_view data) {
         size_t off = 0;
         while (off < data.size()) {
+            #ifdef _WIN32
             auto n = ::send(fd, data.data() + off, static_cast<int>(data.size() - off), 0);
+#else
+            auto n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+#endif
             if (n <= 0) break;
             off += static_cast<size_t>(n);
         }
@@ -270,7 +275,13 @@ private:
         } else if (method == "GET" && target.find("/spaces/vlt_proj1/project_files") != std::string::npos) {
             send_json(client_fd, 200, R"({"files":[{"isDirectory":false,"fileName":"spec.md","path":"notes/spec.md","sizeBytes":42,"contentType":"text/markdown","fileId":"fil_pod_1"}]})");
         } else if (method == "GET" && target.find("/spaces") != std::string::npos) {
-            send_json(client_fd, 200, R"({"spaces":[{"sId":"spc_global","name":"Company Data","kind":"global","isRestricted":false},{"sId":"vlt_proj1","name":"Continue","kind":"project","isRestricted":true}]})");
+            if (reject_system_space_kind.load() && target.find("system") != std::string::npos) {
+                send_json(client_fd, 403, R"({"error":{"type":"workspace_auth_error","message":"system space requires admin"}})");
+            } else if (target.find("project") != std::string::npos) {
+                send_json(client_fd, 200, R"({"spaces":[{"sId":"spc_global","name":"Company Data","kind":"global","isRestricted":false},{"sId":"vlt_proj1","name":"Continue","kind":"project","isRestricted":true}]})");
+            } else {
+                send_json(client_fd, 200, R"({"spaces":[{"sId":"spc_global","name":"Company Data","kind":"global","isRestricted":false}]})");
+            }
         } else if (method == "GET" && target.find("/skills") != std::string::npos) {
             send_json(client_fd, 200, R"({"skills":[{"sId":"sk_1","name":"Computer","userFacingDescription":"Run code in sandbox","status":"active","availability":"users_and_agents"}]})");
         } else if (method == "POST" && target.find("/pods/vlt_proj1/files/") != std::string::npos) {
@@ -789,7 +800,7 @@ void test_oauth_models_spaces_and_native_bridge() {
     std::filesystem::create_directories(tmp_dir, ec);
     std::filesystem::path cfg_path = tmp_dir / "config.json";
 
-    CHECK(std::string(dc_version()) == "2.1.0");
+    CHECK(std::string(dc_version()) == "2.2.0");
     DcHandle* h = dc_create(cfg_path.string().c_str(), tmp_dir.string().c_str());
     CHECK(h != nullptr);
 
@@ -1011,6 +1022,224 @@ void test_oauth_models_spaces_and_native_bridge() {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+
+void test_v22_mcp_scopes_workdir_and_pods() {
+    // 1. Default workdir sanitizer rejects Edge/Chrome/Windows/Program Files directories
+    CHECK(is_unsuitable_default_workdir("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\131.0.2903.86"));
+    CHECK(is_unsuitable_default_workdir("C:/Users/Junior/AppData/Local/Microsoft/Edge/Application"));
+    CHECK(is_unsuitable_default_workdir("C:\\Windows\\System32"));
+    CHECK(is_unsuitable_default_workdir("C:\\Program Files"));
+    CHECK(!is_unsuitable_default_workdir("C:\\Users\\Junior\\Projects\\MyGame"));
+    CHECK(!is_unsuitable_default_workdir("/tmp/my_project"));
+
+    // 2. Filesystem scopes (ProjectOnly, AllowedFolders, WholeDrive, FullPc) + ReadOnly mode + 11 tools
+    std::filesystem::path base_tmp = std::filesystem::temp_directory_path() / "dustcode_v22_scope_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base_tmp, ec);
+    std::filesystem::path proj_dir = base_tmp / "proj";
+    std::filesystem::path extra_dir = base_tmp / "extra";
+    std::filesystem::path outside_dir = base_tmp / "outside";
+    std::filesystem::create_directories(proj_dir, ec);
+    std::filesystem::create_directories(extra_dir, ec);
+    std::filesystem::create_directories(outside_dir, ec);
+
+    {
+        std::ofstream(proj_dir / "a.cpp") << "int alpha = 1;\nint beta = 1;\n";
+        std::ofstream(extra_dir / "b.txt") << "hello extra\n";
+        std::ofstream(outside_dir / "c.txt") << "hello outside\n";
+    }
+
+    LocalToolExecutor exec(proj_dir, ApprovalMode::FullAuto, false, 15, FilesystemScope::ProjectOnly);
+    // ProjectOnly blocks extra_dir and outside_dir
+    {
+        Json args = Json::object();
+        args.set("path", (extra_dir / "b.txt").string());
+        CHECK(!exec.execute("read_file", args).ok);
+    }
+    // AllowedFolders permits extra_dir, still blocks outside_dir
+    exec.set_allowed_folders({extra_dir.string()});
+    exec.set_filesystem_scope(FilesystemScope::AllowedFolders);
+    {
+        Json a1 = Json::object();
+        a1.set("path", (extra_dir / "b.txt").string());
+        ToolExecutionResult r1 = exec.execute("read_file", a1);
+        CHECK(r1.ok && r1.output.find("hello extra") != std::string::npos);
+
+        Json a2 = Json::object();
+        a2.set("path", (outside_dir / "c.txt").string());
+        CHECK(!exec.execute("read_file", a2).ok);
+    }
+    // FullPc permits outside_dir
+    exec.set_filesystem_scope(FilesystemScope::FullPc);
+    CHECK(exec.allow_outside_workspace());
+    {
+        Json a2 = Json::object();
+        a2.set("path", (outside_dir / "c.txt").string());
+        ToolExecutionResult r2 = exec.execute("read_file", a2);
+        CHECK(r2.ok && r2.output.find("hello outside") != std::string::npos);
+    }
+    // ReadOnly mode allows read_file/list_drives/grep_search, blocks write/edit/move/delete/run_command
+    exec.set_approval_mode(ApprovalMode::ReadOnly);
+    {
+        CHECK(exec.execute("list_drives", Json::object()).ok);
+        Json wa = Json::object();
+        wa.set("path", "blocked.txt");
+        wa.set("content", "nope");
+        ToolExecutionResult wr = exec.execute("write_file", wa);
+        CHECK(!wr.ok && wr.denied);
+        Json ca = Json::object();
+        ca.set("command", "echo blocked");
+        ToolExecutionResult cr = exec.execute("run_command", ca);
+        CHECK(!cr.ok && cr.denied);
+    }
+    // FullAuto: test edit_file expected_replacements, move_file, grep_search file_pattern, recursive list_dir, delete_file snapshot
+    exec.set_approval_mode(ApprovalMode::FullAuto);
+    {
+        Json ea = Json::object();
+        ea.set("path", "a.cpp");
+        ea.set("old_string", "= 1;");
+        ea.set("new_string", "= 99;");
+        ea.set("expected_replacements", 2);
+        ToolExecutionResult er = exec.execute("edit_file", ea);
+        CHECK(er.ok);
+
+        Json ga = Json::object();
+        ga.set("pattern", "99");
+        ga.set("file_pattern", "*.cpp");
+        ToolExecutionResult gr = exec.execute("grep_search", ga);
+        CHECK(gr.ok && gr.output.find("a.cpp:1:") != std::string::npos);
+
+        Json ma = Json::object();
+        ma.set("source", "a.cpp");
+        ma.set("destination", "sub/a_moved.cpp");
+        CHECK(exec.execute("move_file", ma).ok);
+        CHECK(std::filesystem::exists(proj_dir / "sub/a_moved.cpp"));
+
+        Json la = Json::object();
+        la.set("path", ".");
+        la.set("recursive", true);
+        ToolExecutionResult lr = exec.execute("list_dir", la);
+        CHECK(lr.ok && lr.output.find("sub/a_moved.cpp") != std::string::npos);
+
+        Json da = Json::object();
+        da.set("path", "sub/a_moved.cpp");
+        ToolExecutionResult dr = exec.execute("delete_file", da);
+        CHECK(dr.ok && dr.had_previous_file && dr.previous_content.find("99") != std::string::npos);
+    }
+
+    // 3. MCP tool definitions: 11 tools, zero `_meta.dust.stake = "never_ask"` (matching dust-cli!)
+    Json defs = exec.mcp_tool_definitions_for_session();
+    CHECK(defs.is_array() && defs.size() == 11);
+    for (size_t i = 0; i < defs.size(); ++i) {
+        const Json& t = defs.at_index(i);
+        CHECK(!t.contains("_meta"));
+        CHECK(t.get("inputSchema").get("type").as_string_or("") == "object");
+    }
+
+    // 4. MCP JSON-RPC handshake echoes requested protocolVersion & includes instructions + notifications/initialized
+    AppConfig cfg;
+    DustApiClient dummy_api(cfg);
+    McpBridge unit_mcp(dummy_api, exec);
+    {
+        Json init_req = Json::parse(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"dust","version":"1.0"}}})").value();
+        auto init_res = unit_mcp.handle_jsonrpc(init_req);
+        CHECK(init_res.has_value());
+        CHECK(init_res->get("id").as_int(-1) == 0);
+        CHECK(init_res->get("result").get("protocolVersion").as_string_or("") == "2025-11-25");
+        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "2.2.0");
+        CHECK(init_res->get("result").get("instructions").as_string_or("").find("DustCode Desktop") != std::string::npos);
+
+        Json notif = Json::parse(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").value();
+        CHECK(!unit_mcp.handle_jsonrpc(notif).has_value());
+
+        Json res_list = Json::parse(R"({"jsonrpc":"2.0","id":7,"method":"resources/list"})").value();
+        auto rl = unit_mcp.handle_jsonrpc(res_list);
+        CHECK(rl.has_value() && rl->get("result").get("resources").is_array());
+    }
+
+    // 5. Live MockDustServer: verify list_spaces fallback when `system` kind returns 403,
+    //    MCP diagnostics telemetry (sseConnected, toolsListed, state=="active"), and native_bridge scope commands
+    MockDustServer server;
+    server.reject_system_space_kind.store(true);
+    CHECK(server.start());
+
+    std::filesystem::path cfg_path = base_tmp / "v22_config.json";
+    DcHandle* h = dc_create(cfg_path.string().c_str(), proj_dir.string().c_str());
+    CHECK(h != nullptr);
+    auto call_b = [h](const Json& req) -> Json {
+        char* raw = dc_call_json(h, req.dump().c_str());
+        auto parsed = Json::parse(raw ? raw : "");
+        dc_free_string(raw);
+        return parsed.value_or(Json::object());
+    };
+
+    {
+        Json sc = Json::object();
+        sc.set("cmd", "save_config");
+        sc.set("workspaceId", "w_test");
+        sc.set("accessToken", "oauth_test_tok");
+        sc.set("authMode", "oauth");
+        sc.set("customApiUrl", server.base_url());
+        CHECK(call_b(sc).get("ok").as_bool(false));
+
+        // Pods listing succeeds even when ?kinds=system,... returns 403!
+        Json sp = call_b(Json::parse(R"({"cmd":"list_spaces"})").value());
+        CHECK(sp.get("ok").as_bool(false));
+        CHECK(sp.get("spaces").size() == 2);
+        bool saw_project = false;
+        for (size_t i = 0; i < sp.get("spaces").size(); ++i) {
+            if (sp.get("spaces").at_index(i).get("kind").as_string_or("") == "project") saw_project = true;
+        }
+        CHECK(saw_project);
+
+        // Filesystem scope persistence via native_bridge
+        Json fs_req = Json::object();
+        fs_req.set("cmd", "set_filesystem_scope");
+        fs_req.set("scope", "full_pc");
+        Json fs_res = call_b(fs_req);
+        CHECK(fs_res.get("ok").as_bool(false));
+        CHECK(fs_res.get("filesystemScope").as_string_or("") == "full_pc");
+        CHECK(fs_res.get("allowOutsideWorkspace").as_bool(false));
+
+        Json drv_res = call_b(Json::parse(R"({"cmd":"list_drives"})").value());
+        CHECK(drv_res.get("ok").as_bool(false));
+        CHECK(drv_res.get("drives").size() >= 1);
+
+        // Start MCP bridge -> wait for mock server to push initialize + tools/list + tools/call
+        {
+            std::lock_guard<std::mutex> lk(server.data_mutex);
+            server.mcp_target_file_to_read = (outside_dir / "c.txt").string();
+        }
+        Json mcp_start = call_b(Json::parse(R"({"cmd":"start_mcp_bridge"})").value());
+        CHECK(mcp_start.get("ok").as_bool(false));
+        CHECK(mcp_start.get("active").as_bool(false));
+
+        Json diag = Json::object();
+        for (int i = 0; i < 60; ++i) {
+            diag = call_b(Json::parse(R"({"cmd":"get_mcp_diagnostics"})").value());
+            if (diag.get("toolsListed").as_bool(false) && diag.get("toolCallCount").as_int(0) >= 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(diag.get("ok").as_bool(false));
+        CHECK(diag.get("sseConnected").as_bool(false));
+        CHECK(diag.get("handshakeCompleted").as_bool(false));
+        CHECK(diag.get("toolsListed").as_bool(false));
+        CHECK(diag.get("state").as_string_or("") == "active");
+        CHECK(diag.get("lastSseStatus").as_int(0) == 200);
+        CHECK(diag.get("lastResultStatus").as_int(0) == 200);
+        CHECK(diag.get("recentEvents").size() >= 3);
+    }
+
+    dc_destroy(h);
+    // Verify config reloaded filesystem_scope == FullPc from disk
+    AppConfig reloaded = load_config(cfg_path);
+    CHECK(reloaded.filesystem_scope == FilesystemScope::FullPc);
+    CHECK(reloaded.allow_outside_workspace);
+
+    server.stop();
+    std::filesystem::remove_all(base_tmp, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1026,6 +1255,8 @@ int main() {
     test_live_mock_dust_integration();
     std::cout << "Running test_oauth_models_spaces_and_native_bridge...\n" << std::flush;
     test_oauth_models_spaces_and_native_bridge();
+    std::cout << "Running test_v22_mcp_scopes_workdir_and_pods...\n" << std::flush;
+    test_v22_mcp_scopes_workdir_and_pods();
 
     std::cout << "DustCode test summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

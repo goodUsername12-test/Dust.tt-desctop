@@ -1,11 +1,13 @@
 #include "dustcode/local_tools.hpp"
 #include "dustcode/diff.hpp"
 
-#include <cctype>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <regex>
 #include <sstream>
 #include <thread>
@@ -29,6 +31,37 @@
 namespace dustcode {
 namespace {
 
+std::string get_env_local(const char* name) {
+#ifdef _WIN32
+    char* val = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&val, &len, name) == 0 && val != nullptr) {
+        std::string out(val);
+        std::free(val);
+        return out;
+    }
+    return "";
+#else
+    const char* val = std::getenv(name);
+    return val ? std::string(val) : std::string();
+#endif
+}
+
+std::string expand_tilde_path(std::string_view raw) {
+    if (raw == "~" || (raw.size() >= 2 && raw[0] == '~' && (raw[1] == '/' || raw[1] == '\\'))) {
+#ifdef _WIN32
+        std::string home = get_env_local("USERPROFILE");
+#else
+        std::string home = get_env_local("HOME");
+#endif
+        if (!home.empty()) {
+            if (raw.size() == 1) return home;
+            return home + std::string(raw.substr(1));
+        }
+    }
+    return std::string(raw);
+}
+
 bool is_binary_buffer(std::string_view data) {
     size_t check = std::min<size_t>(data.size(), 4096);
     for (size_t i = 0; i < check; ++i) {
@@ -39,11 +72,18 @@ bool is_binary_buffer(std::string_view data) {
 
 bool should_skip_dir_name(const std::string& name) {
     return name == ".git" || name == "node_modules" || name == ".vs" ||
-           name == ".idea" || name == "__pycache__" || name == ".venv";
+           name == ".idea" || name == "__pycache__" || name == ".venv" ||
+           name == "$Recycle.Bin" || name == "System Volume Information";
 }
 
 std::string normalize_slashes(std::string s) {
     std::replace(s.begin(), s.end(), '\\', '/');
+    return s;
+}
+
+std::string to_lower_copy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     return s;
 }
 
@@ -53,16 +93,25 @@ bool is_subpath(const std::filesystem::path& candidate, const std::filesystem::p
     for (; r_it != root.end(); ++r_it, ++c_it) {
         if (c_it == candidate.end()) return false;
 #ifdef _WIN32
-        std::string a = c_it->string();
-        std::string b = r_it->string();
-        std::transform(a.begin(), a.end(), a.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        std::transform(b.begin(), b.end(), b.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        if (a != b) return false;
+        if (to_lower_copy(c_it->string()) != to_lower_copy(r_it->string())) return false;
 #else
         if (*c_it != *r_it) return false;
 #endif
     }
     return true;
+}
+
+bool is_same_drive_or_root(const std::filesystem::path& candidate, const std::filesystem::path& root) {
+#ifdef _WIN32
+    std::string cr = to_lower_copy(candidate.root_name().string());
+    std::string rr = to_lower_copy(root.root_name().string());
+    if (!rr.empty() && !cr.empty()) {
+        return cr == rr;
+    }
+    return to_lower_copy(candidate.root_path().string()) == to_lower_copy(root.root_path().string());
+#else
+    return candidate.root_path() == root.root_path();
+#endif
 }
 
 bool read_file_bytes(const std::filesystem::path& path, size_t max_bytes,
@@ -136,7 +185,10 @@ bool write_file_atomic(const std::filesystem::path& path, std::string_view conte
     return true;
 }
 
-Json make_tool_def(std::string name, std::string description, Json properties, std::vector<std::string> required, std::string stake = "low") {
+// Match dust-cli fsServer.ts cleanly: do NOT emit `_meta.dust.stake = "never_ask"`,
+// which Dust's client-side MCP tool validator can reject or drop. Dust defaults client-side
+// tools to low-stakes, and DustCode's own approval flow handles user confirmation cleanly.
+Json make_tool_def(std::string name, std::string description, Json properties, std::vector<std::string> required) {
     Json tool = Json::object();
     tool.set("name", std::move(name));
     tool.set("description", std::move(description));
@@ -147,13 +199,6 @@ Json make_tool_def(std::string name, std::string description, Json properties, s
     for (auto& r : required) req.push_back(std::move(r));
     schema.set("required", std::move(req));
     tool.set("inputSchema", std::move(schema));
-    if (!stake.empty()) {
-        Json dust_meta = Json::object();
-        dust_meta.set("stake", std::move(stake));
-        Json meta = Json::object();
-        meta.set("dust", std::move(dust_meta));
-        tool.set("_meta", std::move(meta));
-    }
     return tool;
 }
 
@@ -187,6 +232,25 @@ std::wstring utf8_to_wide(std::string_view utf8) {
     MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), w.data(), n);
     return w;
 }
+
+std::string wide_to_utf8(std::wstring_view wide) {
+    if (wide.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::string escape_ps_double_quoted(const std::string& cmd) {
+    std::string out;
+    out.reserve(cmd.size() + 16);
+    for (char ch : cmd) {
+        if (ch == '"') out += "\\\"";
+        else out.push_back(ch);
+    }
+    return out;
+}
 #endif
 
 }  // namespace
@@ -194,13 +258,23 @@ std::wstring utf8_to_wide(std::string_view utf8) {
 LocalToolExecutor::LocalToolExecutor(std::filesystem::path workspace_root,
                                      ApprovalMode approval_mode,
                                      bool allow_outside_workspace,
-                                     int default_timeout_sec)
+                                     int default_timeout_sec,
+                                     FilesystemScope scope,
+                                     std::vector<std::string> allowed_folders)
     : approval_mode_(approval_mode),
-      allow_outside_workspace_(allow_outside_workspace),
+      filesystem_scope_(allow_outside_workspace ? FilesystemScope::FullPc : scope),
+      allow_outside_workspace_(allow_outside_workspace || scope == FilesystemScope::FullPc),
       default_timeout_sec_(std::clamp(default_timeout_sec, 5, 600)) {
     std::error_code ec;
     auto canon = std::filesystem::weakly_canonical(workspace_root, ec);
     workspace_root_ = ec ? workspace_root.lexically_normal() : canon;
+    for (const auto& f : allowed_folders) {
+        if (f.empty()) continue;
+        std::filesystem::path fp(expand_tilde_path(f));
+        std::error_code fec;
+        auto fc = std::filesystem::weakly_canonical(fp, fec);
+        allowed_folders_.push_back(fec ? fp.lexically_normal() : fc);
+    }
 }
 
 void LocalToolExecutor::set_approval_callback(ApprovalCallback cb) {
@@ -221,11 +295,47 @@ ApprovalMode LocalToolExecutor::approval_mode() const {
 void LocalToolExecutor::set_allow_outside_workspace(bool allow) {
     std::lock_guard<std::mutex> lock(mutex_);
     allow_outside_workspace_ = allow;
+    if (allow) {
+        filesystem_scope_ = FilesystemScope::FullPc;
+    } else if (filesystem_scope_ == FilesystemScope::FullPc) {
+        filesystem_scope_ = FilesystemScope::ProjectOnly;
+    }
 }
 
 bool LocalToolExecutor::allow_outside_workspace() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return allow_outside_workspace_;
+    return allow_outside_workspace_ || filesystem_scope_ == FilesystemScope::FullPc;
+}
+
+void LocalToolExecutor::set_filesystem_scope(FilesystemScope scope) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    filesystem_scope_ = scope;
+    allow_outside_workspace_ = (scope == FilesystemScope::FullPc);
+}
+
+FilesystemScope LocalToolExecutor::filesystem_scope() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return filesystem_scope_;
+}
+
+void LocalToolExecutor::set_allowed_folders(std::vector<std::string> folders) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    allowed_folders_.clear();
+    for (const auto& f : folders) {
+        if (f.empty()) continue;
+        std::filesystem::path fp(expand_tilde_path(f));
+        std::error_code ec;
+        auto fc = std::filesystem::weakly_canonical(fp, ec);
+        allowed_folders_.push_back(ec ? fp.lexically_normal() : fc);
+    }
+}
+
+std::vector<std::string> LocalToolExecutor::allowed_folders() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> out;
+    out.reserve(allowed_folders_.size());
+    for (const auto& p : allowed_folders_) out.push_back(p.string());
+    return out;
 }
 
 void LocalToolExecutor::set_workspace_root(std::filesystem::path root) {
@@ -239,6 +349,50 @@ void LocalToolExecutor::set_workspace_root(std::filesystem::path root) {
 std::filesystem::path LocalToolExecutor::workspace_root() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return workspace_root_;
+}
+
+std::string LocalToolExecutor::describe_access_scope() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    switch (filesystem_scope_) {
+        case FilesystemScope::ProjectOnly:
+            return "Project Folder (" + workspace_root_.string() + ")";
+        case FilesystemScope::AllowedFolders: {
+            std::ostringstream oss;
+            oss << "Project + " << allowed_folders_.size() << " Allowed Folder(s) (" << workspace_root_.string();
+            for (const auto& f : allowed_folders_) oss << ", " << f.string();
+            oss << ")";
+            return oss.str();
+        }
+        case FilesystemScope::WholeDrive: {
+            std::string root_str = workspace_root_.root_path().string();
+            if (root_str.empty()) root_str = workspace_root_.string();
+            return "Whole Drive (" + root_str + ")";
+        }
+        case FilesystemScope::FullPc:
+            return "Full PC (All Drives & Folders)";
+    }
+    return "Project Folder";
+}
+
+std::vector<std::string> LocalToolExecutor::enumerate_system_drives() {
+    std::vector<std::string> drives;
+#ifdef _WIN32
+    wchar_t buf[512];
+    DWORD len = GetLogicalDriveStringsW(static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]) - 1), buf);
+    if (len > 0 && len < sizeof(buf) / sizeof(buf[0])) {
+        const wchar_t* p = buf;
+        while (*p) {
+            std::wstring drv(p);
+            drives.push_back(wide_to_utf8(drv));
+            p += drv.size() + 1;
+        }
+    }
+#else
+    drives.push_back("/");
+    std::string home = get_env_local("HOME");
+    if (!home.empty()) drives.push_back(home);
+#endif
+    return drives;
 }
 
 Json LocalToolExecutor::list_project_tree(size_t max_entries) const {
@@ -265,6 +419,9 @@ Json LocalToolExecutor::list_project_tree(size_t max_entries) const {
             it.disable_recursion_pending();
             it.increment(ec);
             continue;
+        }
+        if (it.depth() >= 6) {
+            if (entry.is_directory(ec)) it.disable_recursion_pending();
         }
         std::error_code rel_ec;
         auto rel = std::filesystem::relative(entry.path(), root, rel_ec);
@@ -293,7 +450,6 @@ Json LocalToolExecutor::list_project_tree(size_t max_entries) const {
     return arr;
 }
 
-
 bool LocalToolExecutor::glob_match(std::string_view pattern, std::string_view text) {
     size_t p = 0, t = 0;
     size_t star_p = std::string_view::npos;
@@ -308,7 +464,6 @@ bool LocalToolExecutor::glob_match(std::string_view pattern, std::string_view te
             star_crosses_slash = true;
             ++p;
             if (p < pattern.size() && pattern[p] == '/') {
-                // Allow "**/foo" to match "foo" at root as well
                 if (glob_match(pattern.substr(p + 1), text.substr(t))) return true;
             }
         } else if (p < pattern.size() && pattern[p] == '*') {
@@ -342,18 +497,24 @@ bool LocalToolExecutor::resolve_safe_path(std::string_view raw_path,
                                           std::filesystem::path& out_path,
                                           std::string& error_out) const {
     std::filesystem::path root;
+    FilesystemScope scope;
     bool allow_outside = false;
+    std::vector<std::filesystem::path> extras;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         root = workspace_root_;
+        scope = filesystem_scope_;
         allow_outside = allow_outside_workspace_;
+        extras = allowed_folders_;
     }
 
     if (raw_path.empty()) {
         out_path = root;
         return true;
     }
-    std::filesystem::path candidate(raw_path);
+
+    std::string expanded = expand_tilde_path(raw_path);
+    std::filesystem::path candidate(expanded);
     if (candidate.is_relative()) {
         candidate = root / candidate;
     }
@@ -364,10 +525,30 @@ bool LocalToolExecutor::resolve_safe_path(std::string_view raw_path,
         resolved = candidate.lexically_normal();
     }
 
-    if (!allow_outside && !is_subpath(resolved, root)) {
+    bool permitted = false;
+    if (allow_outside || scope == FilesystemScope::FullPc) {
+        permitted = true;
+    } else if (scope == FilesystemScope::WholeDrive) {
+        permitted = is_same_drive_or_root(resolved, root);
+    } else if (scope == FilesystemScope::AllowedFolders) {
+        permitted = is_subpath(resolved, root);
+        if (!permitted) {
+            for (const auto& extra : extras) {
+                if (is_subpath(resolved, extra)) {
+                    permitted = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        permitted = is_subpath(resolved, root);
+    }
+
+    if (!permitted) {
         error_out = "Access denied: path '" + std::string(raw_path) +
-                    "' resolves outside workspace root '" + root.string() +
-                    "' (use /sandbox off or --allow-outside to permit)";
+                    "' resolves outside allowed scope '" + filesystem_scope_to_string(scope) +
+                    "' (workspace root: '" + root.string() +
+                    "'). Switch Access Scope to 'Whole Drive' or 'Full PC' in DustCode's top bar (or /scope full_pc) to grant broader access.";
         return false;
     }
 
@@ -380,13 +561,16 @@ bool LocalToolExecutor::check_approval(const ToolApprovalRequest& req) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!req.is_mutating) {
-            return true;  // Read-only tools are allowed inside workspace
+            return true;
+        }
+        if (approval_mode_ == ApprovalMode::ReadOnly) {
+            return false;
         }
         if (approval_mode_ == ApprovalMode::FullAuto) {
             return true;
         }
         if (approval_mode_ == ApprovalMode::AutoEdit &&
-            (req.tool_name == "write_file" || req.tool_name == "edit_file")) {
+            (req.tool_name == "write_file" || req.tool_name == "edit_file" || req.tool_name == "move_file")) {
             return true;
         }
         if (session_always_allowed_.count(req.tool_name) > 0) {
@@ -396,7 +580,7 @@ bool LocalToolExecutor::check_approval(const ToolApprovalRequest& req) {
     }
 
     if (!cb) {
-        return false;  // Fail closed when no approval UI is attached
+        return false;
     }
     ApprovalDecision decision = cb(req);
     if (decision == ApprovalDecision::AllowAlwaysForTool) {
@@ -414,12 +598,14 @@ ToolExecutionResult LocalToolExecutor::execute(const std::string& tool_name,
         if (tool_name == "read_file") return tool_read_file(args);
         if (tool_name == "write_file") return tool_write_file(args);
         if (tool_name == "edit_file") return tool_edit_file(args);
+        if (tool_name == "move_file") return tool_move_file(args);
         if (tool_name == "delete_file") return tool_delete_file(args);
         if (tool_name == "list_dir") return tool_list_dir(args);
-        if (tool_name == "glob_files") return tool_glob_files(args);
-        if (tool_name == "grep_search") return tool_grep_search(args);
+        if (tool_name == "list_drives") return tool_list_drives(args);
+        if (tool_name == "glob_files" || tool_name == "search_files") return tool_glob_files(args);
+        if (tool_name == "grep_search" || tool_name == "search_content") return tool_grep_search(args);
         if (tool_name == "run_command") return tool_run_command(args, cancel_flag);
-    if (tool_name == "get_project_info") return tool_get_project_info(args);
+        if (tool_name == "get_project_info") return tool_get_project_info(args);
 
         ToolExecutionResult res;
         res.ok = false;
@@ -446,7 +632,8 @@ ToolExecutionResult LocalToolExecutor::tool_read_file(const Json& args) {
         res.output = err;
         return res;
     }
-    if (!std::filesystem::exists(target) || std::filesystem::is_directory(target)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(target, ec) || std::filesystem::is_directory(target, ec)) {
         res.output = "File not found (or is a directory): " + target.string();
         return res;
     }
@@ -511,7 +698,8 @@ ToolExecutionResult LocalToolExecutor::tool_write_file(const Json& args) {
     }
     const std::string& new_content = args.get("content").as_string();
     std::string old_content;
-    bool existed = std::filesystem::exists(target) && std::filesystem::is_regular_file(target);
+    std::error_code ec;
+    bool existed = std::filesystem::exists(target, ec) && std::filesystem::is_regular_file(target, ec);
     if (existed) {
         read_file_bytes(target, kMaxReadFileBytes, old_content, err);
     }
@@ -532,7 +720,9 @@ ToolExecutionResult LocalToolExecutor::tool_write_file(const Json& args) {
 
     if (!check_approval(req)) {
         res.denied = true;
-        res.output = "User denied write_file on " + raw_path;
+        res.output = (approval_mode() == ApprovalMode::ReadOnly)
+                         ? ("Blocked in read-only mode: write_file on " + raw_path)
+                         : ("User denied write_file on " + raw_path);
         return res;
     }
 
@@ -556,6 +746,7 @@ ToolExecutionResult LocalToolExecutor::tool_edit_file(const Json& args) {
     const std::string& old_str = args.get("old_string").as_string();
     const std::string& new_str = args.get("new_string").as_string();
     bool replace_all = args.get("replace_all").as_bool(false);
+    int64_t expected_repl = args.contains("expected_replacements") ? args.get("expected_replacements").as_int(0) : 0;
 
     if (old_str.empty()) {
         res.output = "old_string must not be empty (use write_file to create or replace a file)";
@@ -585,10 +776,17 @@ ToolExecutionResult LocalToolExecutor::tool_edit_file(const Json& args) {
         pos += old_str.size();
     }
     if (count == 0) {
-        res.output = "old_string not found in " + raw_path;
+        res.output = "old_string not found in " + raw_path + " (read the file first to match exact whitespace/newlines)";
         return res;
     }
-    if (count > 1 && !replace_all) {
+    if (expected_repl > 0) {
+        if (static_cast<int64_t>(count) != expected_repl) {
+            res.output = "Expected " + std::to_string(expected_repl) + " occurrences of old_string in " +
+                         raw_path + ", found " + std::to_string(count);
+            return res;
+        }
+        replace_all = true;
+    } else if (count > 1 && !replace_all) {
         res.output = "old_string matched " + std::to_string(count) +
                      " times in " + raw_path + "; provide more context or set replace_all=true";
         return res;
@@ -627,7 +825,9 @@ ToolExecutionResult LocalToolExecutor::tool_edit_file(const Json& args) {
 
     if (!check_approval(req)) {
         res.denied = true;
-        res.output = "User denied edit_file on " + raw_path;
+        res.output = (approval_mode() == ApprovalMode::ReadOnly)
+                         ? ("Blocked in read-only mode: edit_file on " + raw_path)
+                         : ("User denied edit_file on " + raw_path);
         return res;
     }
 
@@ -638,6 +838,68 @@ ToolExecutionResult LocalToolExecutor::tool_edit_file(const Json& args) {
     res.ok = true;
     res.output = "Edited " + target.string() + " (" + std::to_string(replace_all ? count : 1) +
                  " replacement(s))\n" + diff_plain;
+    return res;
+}
+
+ToolExecutionResult LocalToolExecutor::tool_move_file(const Json& args) {
+    ToolExecutionResult res;
+    std::string src_raw = args.get("source").as_string_or("");
+    std::string dst_raw = args.get("destination").as_string_or("");
+    if (src_raw.empty() || dst_raw.empty()) {
+        res.output = "Missing required arguments: source and destination";
+        return res;
+    }
+
+    std::filesystem::path src, dst;
+    std::string err;
+    if (!resolve_safe_path(src_raw, src, err)) {
+        res.output = err;
+        return res;
+    }
+    if (!resolve_safe_path(dst_raw, dst, err)) {
+        res.output = err;
+        return res;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(src, ec)) {
+        res.output = "Source path does not exist: " + src.string();
+        return res;
+    }
+
+    ToolApprovalRequest req;
+    req.tool_name = "move_file";
+    req.summary = "Move " + src.string() + " -> " + dst.string();
+    req.preview_diff_or_cmd = "MOVE " + src.string() + " -> " + dst.string();
+    req.is_mutating = true;
+
+    if (!check_approval(req)) {
+        res.denied = true;
+        res.output = (approval_mode() == ApprovalMode::ReadOnly)
+                         ? ("Blocked in read-only mode: move_file " + src_raw)
+                         : ("User denied move_file " + src_raw + " -> " + dst_raw);
+        return res;
+    }
+
+    if (dst.has_parent_path()) {
+        std::filesystem::create_directories(dst.parent_path(), ec);
+    }
+    std::filesystem::rename(src, dst, ec);
+    if (ec) {
+        // Cross-device fallback for regular files
+        if (std::filesystem::is_regular_file(src)) {
+            ec.clear();
+            std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+            if (!ec) {
+                std::filesystem::remove(src, ec);
+            }
+        }
+    }
+    if (ec) {
+        res.output = "Failed to move path: " + ec.message();
+        return res;
+    }
+    res.ok = true;
+    res.output = "Moved " + src.string() + " -> " + dst.string();
     return res;
 }
 
@@ -654,7 +916,7 @@ ToolExecutionResult LocalToolExecutor::tool_delete_file(const Json& args) {
         res.output = err;
         return res;
     }
-    if (target == workspace_root_) {
+    if (target == workspace_root()) {
         res.output = "Refusing to delete workspace root directory";
         return res;
     }
@@ -668,6 +930,16 @@ ToolExecutionResult LocalToolExecutor::tool_delete_file(const Json& args) {
         return res;
     }
 
+    // Snapshot text content for revert support
+    std::string old_content;
+    std::string read_err;
+    if (read_file_bytes(target, kMaxReadFileBytes, old_content, read_err) && !is_binary_buffer(old_content)) {
+        res.edited_path = raw_path;
+        res.previous_content = old_content;
+        res.had_previous_file = true;
+        res.diff_preview = generate_unified_diff(raw_path, old_content, "", 3, false);
+    }
+
     ToolApprovalRequest req;
     req.tool_name = "delete_file";
     req.summary = "Delete file " + target.string();
@@ -676,7 +948,9 @@ ToolExecutionResult LocalToolExecutor::tool_delete_file(const Json& args) {
 
     if (!check_approval(req)) {
         res.denied = true;
-        res.output = "User denied delete_file on " + raw_path;
+        res.output = (approval_mode() == ApprovalMode::ReadOnly)
+                         ? ("Blocked in read-only mode: delete_file on " + raw_path)
+                         : ("User denied delete_file on " + raw_path);
         return res;
     }
 
@@ -693,6 +967,9 @@ ToolExecutionResult LocalToolExecutor::tool_list_dir(const Json& args) {
     ToolExecutionResult res;
     std::string raw_path = args.get("path").as_string_or(".");
     int64_t max_entries = std::clamp<int64_t>(args.get("max_entries").as_int(200), 1, 2000);
+    bool recursive = args.get("recursive").as_bool(false);
+    int64_t max_depth = std::clamp<int64_t>(args.get("max_depth").as_int(2), 1, 8);
+    bool include_hidden = args.get("include_hidden").as_bool(false);
 
     std::filesystem::path target;
     std::string err;
@@ -712,18 +989,50 @@ ToolExecutionResult LocalToolExecutor::tool_list_dir(const Json& args) {
         uintmax_t size;
     };
     std::vector<Entry> entries;
-    for (const auto& de : std::filesystem::directory_iterator(target, std::filesystem::directory_options::skip_permission_denied, ec)) {
-        std::error_code e2;
-        bool is_d = de.is_directory(e2);
-        uintmax_t sz = is_d ? 0 : de.file_size(e2);
-        entries.push_back({de.path().filename().string(), is_d, sz});
+
+    if (recursive) {
+        std::filesystem::recursive_directory_iterator it(
+            target, std::filesystem::directory_options::skip_permission_denied, ec);
+        std::filesystem::recursive_directory_iterator end;
+        for (; !ec && it != end && static_cast<int64_t>(entries.size()) < max_entries + 50; it.increment(ec)) {
+            std::error_code e2;
+            std::string fname = it->path().filename().string();
+            bool is_d = it->is_directory(e2);
+            if (!include_hidden && !fname.empty() && fname[0] == '.') {
+                if (is_d) it.disable_recursion_pending();
+                continue;
+            }
+            if (is_d && should_skip_dir_name(fname)) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (is_d && it.depth() + 1 >= max_depth) {
+                it.disable_recursion_pending();
+            }
+            auto rel = std::filesystem::relative(it->path(), target, e2);
+            if (e2) continue;
+            uintmax_t sz = is_d ? 0 : it->file_size(e2);
+            entries.push_back({normalize_slashes(rel.string()), is_d, sz});
+        }
+    } else {
+        for (const auto& de : std::filesystem::directory_iterator(
+                 target, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            std::error_code e2;
+            std::string fname = de.path().filename().string();
+            if (!include_hidden && !fname.empty() && fname[0] == '.') continue;
+            bool is_d = de.is_directory(e2);
+            uintmax_t sz = is_d ? 0 : de.file_size(e2);
+            entries.push_back({fname, is_d, sz});
+        }
     }
+
     std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
         if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
         return a.name < b.name;
     });
 
     std::ostringstream oss;
+    oss << "Directory: " << target.string() << "\n";
     int64_t shown = 0;
     for (const auto& e : entries) {
         if (shown >= max_entries) {
@@ -737,16 +1046,57 @@ ToolExecutionResult LocalToolExecutor::tool_list_dir(const Json& args) {
         }
         ++shown;
     }
+    if (shown == 0) oss << "(empty directory)\n";
     res.ok = true;
-    res.output = oss.str().empty() ? "(empty directory)" : oss.str();
+    res.output = oss.str();
+    return res;
+}
+
+ToolExecutionResult LocalToolExecutor::tool_list_drives(const Json&) {
+    ToolExecutionResult res;
+    std::ostringstream oss;
+    oss << "Active workspace: " << workspace_root().string() << "\n";
+    oss << "Filesystem access scope: " << describe_access_scope() << "\n";
+    oss << "Available drives / roots:\n";
+
+#ifdef _WIN32
+    auto drives = enumerate_system_drives();
+    for (const auto& drv : drives) {
+        std::wstring drv_w = utf8_to_wide(drv);
+        UINT dtype = GetDriveTypeW(drv_w.c_str());
+        const char* kind = "Unknown";
+        switch (dtype) {
+            case DRIVE_FIXED: kind = "Fixed"; break;
+            case DRIVE_REMOVABLE: kind = "Removable"; break;
+            case DRIVE_REMOTE: kind = "Network"; break;
+            case DRIVE_CDROM: kind = "CD-ROM"; break;
+            case DRIVE_RAMDISK: kind = "RAM"; break;
+            default: break;
+        }
+        ULARGE_INTEGER avail{}, total{};
+        oss << "  " << drv << " [" << kind << "]";
+        if (GetDiskFreeSpaceExW(drv_w.c_str(), &avail, &total, nullptr) && total.QuadPart > 0) {
+            double total_gb = static_cast<double>(total.QuadPart) / (1024.0 * 1024.0 * 1024.0);
+            double free_gb = static_cast<double>(avail.QuadPart) / (1024.0 * 1024.0 * 1024.0);
+            oss << "  " << std::fixed << std::setprecision(1) << free_gb << " GB free / " << total_gb << " GB total";
+        }
+        oss << "\n";
+    }
+#else
+    for (const auto& d : enumerate_system_drives()) {
+        oss << "  " << d << "\n";
+    }
+#endif
+    res.ok = true;
+    res.output = oss.str();
     return res;
 }
 
 ToolExecutionResult LocalToolExecutor::tool_glob_files(const Json& args) {
     ToolExecutionResult res;
     std::string pattern = args.get("pattern").as_string_or("**/*");
-    std::string raw_path = args.get("path").as_string_or(".");
-    int64_t max_results = std::clamp<int64_t>(args.get("max_results").as_int(200), 1, 2000);
+    std::string raw_path = args.get("path").as_string_or(args.get("directory").as_string_or("."));
+    int64_t max_results = std::clamp<int64_t>(args.get("max_results").as_int(args.get("limit").as_int(200)), 1, 2000);
 
     std::filesystem::path root;
     std::string err;
@@ -797,6 +1147,7 @@ ToolExecutionResult LocalToolExecutor::tool_grep_search(const Json& args) {
         return res;
     }
     std::string raw_path = args.get("path").as_string_or(".");
+    std::string file_pattern = normalize_slashes(args.get("file_pattern").as_string_or(""));
     int64_t max_results = std::clamp<int64_t>(args.get("max_results").as_int(100), 1, 1000);
     bool icase = args.get("case_insensitive").as_bool(false);
 
@@ -821,6 +1172,12 @@ ToolExecutionResult LocalToolExecutor::tool_grep_search(const Json& args) {
     int64_t hits = 0;
 
     auto scan_file = [&](const std::filesystem::path& file_path, const std::string& display) {
+        if (!file_pattern.empty()) {
+            std::string fname = file_path.filename().string();
+            if (!glob_match(file_pattern, display) && !glob_match(file_pattern, fname)) {
+                return;
+            }
+        }
         std::string content;
         std::string read_err;
         if (!read_file_bytes(file_path, 1024u * 1024u, content, read_err)) return;
@@ -877,6 +1234,7 @@ ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::a
         return res;
     }
     std::string raw_cwd = args.get("cwd").as_string_or(".");
+    std::string shell_pref = to_lower_copy(args.get("shell").as_string_or("cmd"));
     int timeout_sec = static_cast<int>(std::clamp<int64_t>(args.get("timeout_sec").as_int(default_timeout_sec_), 1, 600));
 
     std::filesystem::path cwd;
@@ -885,20 +1243,23 @@ ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::a
         res.output = err;
         return res;
     }
-    if (!std::filesystem::is_directory(cwd)) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(cwd, ec)) {
         res.output = "Working directory does not exist: " + cwd.string();
         return res;
     }
 
     ToolApprovalRequest req;
     req.tool_name = "run_command";
-    req.summary = "Run shell command in " + cwd.string() + " (timeout " + std::to_string(timeout_sec) + "s)";
+    req.summary = "Run " + shell_pref + " command in " + cwd.string() + " (timeout " + std::to_string(timeout_sec) + "s)";
     req.preview_diff_or_cmd = "$ " + command;
     req.is_mutating = true;
 
     if (!check_approval(req)) {
         res.denied = true;
-        res.output = "User denied run_command: " + command;
+        res.output = (approval_mode() == ApprovalMode::ReadOnly)
+                         ? ("Blocked in read-only mode: run_command: " + command)
+                         : ("User denied run_command: " + command);
         return res;
     }
 
@@ -935,7 +1296,13 @@ ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::a
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
     PROCESS_INFORMATION pi{};
-    std::wstring cmdline = L"cmd.exe /C " + utf8_to_wide(command);
+    std::wstring cmdline;
+    if (shell_pref == "powershell" || shell_pref == "pwsh") {
+        cmdline = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" +
+                  utf8_to_wide(escape_ps_double_quoted(command)) + L"\"";
+    } else {
+        cmdline = L"cmd.exe /C " + utf8_to_wide(command);
+    }
     std::wstring cwd_w = cwd.wstring();
 
     BOOL created = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
@@ -1112,15 +1479,34 @@ ToolExecutionResult LocalToolExecutor::tool_get_project_info(const Json&) {
 #else
     oss << "OS: Linux/POSIX\n";
 #endif
+    oss << "Filesystem access scope: " << describe_access_scope() << "\n";
     oss << "Approval mode: " << approval_mode_to_string(approval_mode()) << "\n";
-    oss << "Top-level entries:\n";
+    auto drives = enumerate_system_drives();
+    if (!drives.empty()) {
+        oss << "System drives: ";
+        for (size_t i = 0; i < drives.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << drives[i];
+        }
+        oss << "\n";
+    }
     std::error_code ec;
+    if (std::filesystem::exists(root / ".git", ec)) {
+        std::ifstream head(root / ".git" / "HEAD");
+        std::string head_line;
+        if (head && std::getline(head, head_line)) {
+            oss << "Git HEAD: " << head_line << "\n";
+        }
+    }
+    oss << "Top-level entries:\n";
     int shown = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
-        if (ec || shown >= 40) break;
+    for (const auto& entry : std::filesystem::directory_iterator(
+             root, std::filesystem::directory_options::skip_permission_denied, ec)) {
+        if (ec || shown >= 50) break;
         std::string name = entry.path().filename().string();
         if (should_skip_dir_name(name)) continue;
-        oss << (entry.is_directory(ec) ? "  [dir]  " : "  [file] ") << name << "\n";
+        std::error_code e2;
+        oss << (entry.is_directory(e2) ? "  [dir]  " : "  [file] ") << name << "\n";
         ++shown;
     }
     res.ok = true;
@@ -1129,116 +1515,164 @@ ToolExecutionResult LocalToolExecutor::tool_get_project_info(const Json&) {
 }
 
 Json LocalToolExecutor::mcp_tool_definitions() {
-    return mcp_tool_definitions_for_workspace("");
+    return mcp_tool_definitions_for_workspace("", FilesystemScope::ProjectOnly);
 }
 
-Json LocalToolExecutor::mcp_tool_definitions_for_workspace(const std::string& workspace_root_str) {
+Json LocalToolExecutor::mcp_tool_definitions_for_workspace(const std::string& workspace_root_str,
+                                                           FilesystemScope scope) {
     Json tools = Json::array();
-    std::string ctx_suffix = workspace_root_str.empty()
-                                 ? ""
-                                 : (" (Local PC workspace root: " + workspace_root_str + ")");
+    std::string scope_note = " [Scope: " + filesystem_scope_to_string(scope);
+    if (!workspace_root_str.empty()) {
+        scope_note += ", Root: " + workspace_root_str;
+    }
+    scope_note += "]";
 
-    // Set stake="never_ask" on local Client-Side MCP tools so Dust dispatches them directly
-    // to DustCode Desktop, where our local approval card (with full unified diffs and
-    // Suggest / Auto-Edit / Full-Auto modes) provides a single clean approval gate with zero double-prompts.
     {
         Json p = Json::object();
         tools.push_back(make_tool_def("get_project_info",
-            "Get the user's open local PC project folder path, OS, and top-level files." + ctx_suffix,
-            std::move(p), {}, "never_ask"));
+            "Inspect the user's local PC workspace folder, OS, filesystem scope, drives, Git HEAD, and top-level files." + scope_note,
+            std::move(p), {}));
     }
     {
         Json p = Json::object();
-        p.set("path", prop_string("Path to the file relative to the workspace root (or absolute inside workspace)."));
+        tools.push_back(make_tool_def("list_drives",
+            "List all available local PC drives and roots (e.g. C:\\, D:\\) along with free space and active access scope." + scope_note,
+            std::move(p), {}));
+    }
+    {
+        Json p = Json::object();
+        p.set("path", prop_string("Directory path (default: '.'). Absolute paths like 'C:\\Users\\...' are supported when allowed by scope."));
+        p.set("recursive", prop_bool("If true, recursively list subdirectories up to max_depth (default: false)."));
+        p.set("max_depth", prop_int("Maximum recursion depth when recursive=true (default: 2, max: 8)."));
+        p.set("include_hidden", prop_bool("Include dotfiles/hidden entries (default: false)."));
+        p.set("max_entries", prop_int("Maximum entries to list (default: 200, max: 2000)."));
+        tools.push_back(make_tool_def("list_dir",
+            "List files and subdirectories directly on the user's local PC." + scope_note,
+            std::move(p), {}));
+    }
+    {
+        Json p = Json::object();
+        p.set("path", prop_string("Path to the local file (relative to workspace root or absolute path)."));
         p.set("offset", prop_int("1-based starting line number (default: 1)."));
         p.set("limit", prop_int("Maximum number of lines to read (default: 250, max: 2000)."));
         tools.push_back(make_tool_def("read_file",
-            "Read a text file from the user's local PC project with line numbers." + ctx_suffix,
-            std::move(p), {"path"}, "never_ask"));
+            "Read a text file from the user's local PC with 1-based line numbers." + scope_note,
+            std::move(p), {"path"}));
     }
     {
         Json p = Json::object();
-        p.set("path", prop_string("Path to create or overwrite."));
+        p.set("path", prop_string("Path to create or overwrite on the local PC."));
         p.set("content", prop_string("Complete UTF-8 text content to write."));
         tools.push_back(make_tool_def("write_file",
-            "Create a new file or overwrite an existing file atomically on the user's local PC." + ctx_suffix,
-            std::move(p), {"path", "content"}, "never_ask"));
+            "Create a new file or overwrite an existing file atomically on the user's local PC." + scope_note,
+            std::move(p), {"path", "content"}));
     }
     {
         Json p = Json::object();
-        p.set("path", prop_string("Path to the file to edit."));
-        p.set("old_string", prop_string("Exact existing text to replace."));
-        p.set("new_string", prop_string("Replacement text."));
+        p.set("path", prop_string("Path to the file to edit on the local PC."));
+        p.set("old_string", prop_string("Exact literal text to replace (include surrounding lines for uniqueness)."));
+        p.set("new_string", prop_string("Exact literal replacement text."));
         p.set("replace_all", prop_bool("If true, replace all occurrences; default false requires a unique match."));
+        p.set("expected_replacements", prop_int("Optional expected occurrence count for batch replacement."));
         tools.push_back(make_tool_def("edit_file",
-            "Perform an exact surgical search-and-replace edit on a local file and return a unified diff." + ctx_suffix,
-            std::move(p), {"path", "old_string", "new_string"}, "never_ask"));
+            "Perform an exact surgical search-and-replace edit on a local file and return a unified diff." + scope_note,
+            std::move(p), {"path", "old_string", "new_string"}));
     }
     {
         Json p = Json::object();
-        p.set("path", prop_string("Path to the file to delete."));
+        p.set("source", prop_string("Existing file or directory path to move or rename."));
+        p.set("destination", prop_string("New destination path."));
+        tools.push_back(make_tool_def("move_file",
+            "Move or rename a local file or directory on the user's PC." + scope_note,
+            std::move(p), {"source", "destination"}));
+    }
+    {
+        Json p = Json::object();
+        p.set("path", prop_string("Path to the file to delete on the local PC."));
         tools.push_back(make_tool_def("delete_file",
-            "Delete a single regular file inside the user's local workspace." + ctx_suffix,
-            std::move(p), {"path"}, "never_ask"));
+            "Delete a single regular file on the user's local PC." + scope_note,
+            std::move(p), {"path"}));
     }
     {
         Json p = Json::object();
-        p.set("path", prop_string("Directory path (default: '.')."));
-        p.set("max_entries", prop_int("Maximum entries to list (default: 200)."));
-        tools.push_back(make_tool_def("list_dir",
-            "List files and subdirectories in a directory on the user's local PC." + ctx_suffix,
-            std::move(p), {}, "never_ask"));
-    }
-    {
-        Json p = Json::object();
-        p.set("pattern", prop_string("Glob pattern such as '**/*.cpp' or 'src/*.hpp'."));
+        p.set("pattern", prop_string("Glob pattern such as '**/*.cpp', '**/*.cs', or 'src/*.hpp'."));
         p.set("path", prop_string("Base directory to search from (default: '.')."));
-        p.set("max_results", prop_int("Maximum matching files (default: 200)."));
+        p.set("max_results", prop_int("Maximum matching files (default: 200, max: 2000)."));
         tools.push_back(make_tool_def("glob_files",
-            "Find files matching a glob pattern inside the user's local project." + ctx_suffix,
-            std::move(p), {"pattern"}, "never_ask"));
+            "Find files matching a glob pattern on the user's local PC." + scope_note,
+            std::move(p), {"pattern"}));
     }
     {
         Json p = Json::object();
         p.set("pattern", prop_string("ECMAScript regular expression to search for."));
         p.set("path", prop_string("File or directory to search in (default: '.')."));
+        p.set("file_pattern", prop_string("Optional filename glob filter such as '*.cpp' or '*.cs'."));
         p.set("case_insensitive", prop_bool("Case-insensitive matching (default: false)."));
-        p.set("max_results", prop_int("Maximum matching lines (default: 100)."));
+        p.set("max_results", prop_int("Maximum matching lines (default: 100, max: 1000)."));
         tools.push_back(make_tool_def("grep_search",
-            "Search local project text files for a regular expression." + ctx_suffix,
-            std::move(p), {"pattern"}, "never_ask"));
+            "Search local PC text files for a regular expression." + scope_note,
+            std::move(p), {"pattern"}));
     }
     {
         Json p = Json::object();
-        p.set("command", prop_string("Shell command to execute locally (cmd.exe /C on Windows, /bin/sh -c on POSIX)."));
+        p.set("command", prop_string("Shell command to execute locally on the user's PC."));
         p.set("cwd", prop_string("Working directory (default: '.')."));
+        p.set("shell", prop_string("Shell on Windows: 'cmd' (default) or 'powershell'. Ignored on POSIX."));
         p.set("timeout_sec", prop_int("Command timeout in seconds (default: 60, max: 600)."));
         tools.push_back(make_tool_def("run_command",
-            "Execute a build, test, git, or shell command on the user's local PC and return exit code and output." + ctx_suffix,
-            std::move(p), {"command"}, "never_ask"));
+            "Execute a build, test, git, PowerShell, or CMD command on the user's local PC and return exit code and output." + scope_note,
+            std::move(p), {"command"}));
     }
 
     return tools;
 }
 
-std::string LocalToolExecutor::build_fallback_tool_prompt() const {
+Json LocalToolExecutor::mcp_tool_definitions_for_session() const {
+    return mcp_tool_definitions_for_workspace(workspace_root().string(), filesystem_scope());
+}
+
+std::string LocalToolExecutor::build_mcp_server_instructions() const {
+    std::ostringstream oss;
+    oss << "DustCode Desktop Local PC Bridge is connected directly to the user's Windows/local machine. "
+        << "Open workspace root: " << workspace_root().string() << ". "
+        << "Active filesystem scope: " << describe_access_scope() << ". "
+        << "Approval mode: " << approval_mode_to_string(approval_mode()) << ". "
+        << "Whenever the user asks about files, folders, drives, code, git, builds, or commands on their PC, "
+        << "USE THESE LOCAL TOOLS (get_project_info, list_drives, list_dir, read_file, write_file, edit_file, move_file, delete_file, glob_files, grep_search, run_command) "
+        << "instead of Dust cloud conversation/pod file tools like files__list.";
+    return oss.str();
+}
+
+std::string LocalToolExecutor::build_fallback_tool_prompt(bool hybrid_with_mcp) const {
     std::ostringstream oss;
     oss << "[DustCode Local PC Bridge Active]\n"
-        << "Workspace root: " << workspace_root().string() << "\n"
-        << "You can continue using all your Dust workspace tools (such as GitHub, company data, web search) normally.\n"
-        << "In addition, to inspect/edit files or run commands on the user's local PC, emit one or more blocks using this exact XML tag format:\n"
-        << "<dustcode_tool>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</dustcode_tool>\n"
-        << "Wait for the user's local client to reply with <dustcode_tool_result> before assuming any local tool succeeded.\n"
-        << "Available local tools:\n"
+        << "You are connected to the user's local computer via DustCode Desktop (Claude Code / Codex workflow).\n"
+        << "Open workspace root: " << workspace_root().string() << "\n"
+        << "Filesystem access scope: " << describe_access_scope() << "\n"
+        << "Approval mode: " << approval_mode_to_string(approval_mode()) << "\n";
+    if (hybrid_with_mcp) {
+        oss << "IMPORTANT: Whenever the user asks about files, code, folders, drives, or commands on their PC, "
+            << "do NOT use Dust cloud files__list or say you cannot browse their PC. "
+            << "If native DustCode local MCP tools (list_dir, read_file, edit_file, run_command, etc.) appear in your tool declarations, call them directly. "
+            << "If they are NOT in your native tool declarations, invoke them immediately using this exact XML tag format:\n";
+    } else {
+        oss << "IMPORTANT: To inspect, search, edit, create, move, or delete files or run commands on the user's local PC "
+            << "(instead of Dust cloud files__list), emit one or more blocks using this exact XML tag format:\n";
+    }
+    oss << "<dustcode_tool>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</dustcode_tool>\n"
+        << "When emitting <dustcode_tool> tags, wait for DustCode Desktop to reply with <dustcode_tool_result> before claiming any action succeeded.\n"
+        << "Available local PC tools:\n"
         << "- get_project_info()\n"
+        << "- list_drives()\n"
+        << "- list_dir(path?, recursive?, max_depth?, include_hidden?, max_entries?)\n"
         << "- read_file(path, offset?, limit?)\n"
         << "- write_file(path, content)\n"
-        << "- edit_file(path, old_string, new_string, replace_all?)\n"
+        << "- edit_file(path, old_string, new_string, replace_all?, expected_replacements?)\n"
+        << "- move_file(source, destination)\n"
         << "- delete_file(path)\n"
-        << "- list_dir(path?, max_entries?)\n"
         << "- glob_files(pattern, path?, max_results?)\n"
-        << "- grep_search(pattern, path?, case_insensitive?, max_results?)\n"
-        << "- run_command(command, cwd?, timeout_sec?)\n"
+        << "- grep_search(pattern, path?, file_pattern?, case_insensitive?, max_results?)\n"
+        << "- run_command(command, cwd?, shell?, timeout_sec?)\n"
         << "When finished with local actions, answer the user directly without emitting <dustcode_tool> tags.\n"
         << "[End Local PC Bridge]\n\n";
     return oss.str();

@@ -307,6 +307,41 @@ public partial class MainWindow : Window
         await _vm.RunQuickTerminalCommandAsync("git diff --stat");
     }
 
+
+    private async void BtnRefreshPods_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RefreshPodsAsync();
+    }
+
+    private async void BtnReconnectMcp_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.ReconnectMcpAsync();
+    }
+
+    private async void BtnRefreshDiagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        string summary = await _vm.RefreshMcpDiagnosticsAsync();
+        _vm.AppendLog("=== MCP Diagnostics ===
+" + summary);
+        _vm.StatusBarText = "MCP diagnostics refreshed.";
+    }
+
+    private async void BtnCopyDiagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        string summary = await _vm.RefreshMcpDiagnosticsAsync();
+        Clipboard.SetText(summary);
+        _vm.StatusBarText = "MCP diagnostics copied to clipboard.";
+    }
+
+    private void BtnCopyLogs_Click(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrEmpty(_vm.LogsText))
+        {
+            Clipboard.SetText(_vm.LogsText);
+            _vm.StatusBarText = "Logs copied to clipboard.";
+        }
+    }
+
     private void BtnClearTerm_Click(object sender, RoutedEventArgs e)
     {
         _vm.TerminalOutput = "";

@@ -1,6 +1,8 @@
 #include "dustcode/config.hpp"
 #include "dustcode/json.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -49,6 +51,14 @@ std::string default_username() {
     if (pw && pw->pw_name) return pw->pw_name;
     return "dustcode_user";
 #endif
+}
+
+std::string to_lower_slashes(std::string s) {
+    std::replace(s.begin(), s.end(), '\\', '/');
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
 }
 
 #ifdef _WIN32
@@ -116,6 +126,7 @@ std::string AppConfig::effective_workos_base_url() const {
 
 std::string approval_mode_to_string(ApprovalMode m) {
     switch (m) {
+        case ApprovalMode::ReadOnly: return "read-only";
         case ApprovalMode::Suggest: return "suggest";
         case ApprovalMode::AutoEdit: return "auto-edit";
         case ApprovalMode::FullAuto: return "full-auto";
@@ -124,9 +135,28 @@ std::string approval_mode_to_string(ApprovalMode m) {
 }
 
 std::optional<ApprovalMode> approval_mode_from_string(std::string_view s) {
-    if (s == "suggest") return ApprovalMode::Suggest;
+    if (s == "read-only" || s == "read_only" || s == "plan") return ApprovalMode::ReadOnly;
+    if (s == "suggest" || s == "ask") return ApprovalMode::Suggest;
     if (s == "auto-edit" || s == "auto_edit") return ApprovalMode::AutoEdit;
     if (s == "full-auto" || s == "full_auto" || s == "auto") return ApprovalMode::FullAuto;
+    return std::nullopt;
+}
+
+std::string filesystem_scope_to_string(FilesystemScope s) {
+    switch (s) {
+        case FilesystemScope::ProjectOnly: return "project";
+        case FilesystemScope::AllowedFolders: return "allowed_folders";
+        case FilesystemScope::WholeDrive: return "drive";
+        case FilesystemScope::FullPc: return "full_pc";
+    }
+    return "project";
+}
+
+std::optional<FilesystemScope> filesystem_scope_from_string(std::string_view s) {
+    if (s == "project" || s == "project_only" || s == "workspace") return FilesystemScope::ProjectOnly;
+    if (s == "allowed_folders" || s == "folders") return FilesystemScope::AllowedFolders;
+    if (s == "drive" || s == "whole_drive") return FilesystemScope::WholeDrive;
+    if (s == "full_pc" || s == "full-pc" || s == "all" || s == "unrestricted") return FilesystemScope::FullPc;
     return std::nullopt;
 }
 
@@ -136,6 +166,93 @@ std::string auth_mode_to_string(AuthMode m) {
 
 AuthMode auth_mode_from_string(std::string_view s) {
     return (s == "oauth") ? AuthMode::OAuthToken : AuthMode::ApiKey;
+}
+
+bool is_unsuitable_default_workdir(const std::filesystem::path& p) {
+    if (p.empty()) return true;
+    std::string norm = to_lower_slashes(p.lexically_normal().string());
+    while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+
+    // Reject Windows OS/system/browser installation/temp directories as accidental startup defaults
+    static const char* const kBadSubstrings[] = {
+        "/microsoft/edge",
+        "/google/chrome",
+        "/mozilla firefox",
+        "/bravesoftware/",
+        "/opera software/",
+        "/appdata/local/temp",
+        "/appdata/local/microsoft",
+        "/appdata/local/programs",
+        "/appdata/roaming/microsoft",
+        "/program files (x86)",
+        "/program files/",
+        "/programdata",
+        "/windows/system32",
+        "/windows/syswow64",
+        "/windows/winsxs",
+        "/$recycle.bin",
+    };
+    for (const char* bad : kBadSubstrings) {
+        if (norm.find(bad) != std::string::npos) return true;
+    }
+    if (norm.size() >= 10 && norm.substr(norm.size() - 8) == "/windows") return true;
+    if (norm.size() >= 14 && norm.substr(norm.size() - 14) == "/program files") return true;
+    if (norm == "/usr" || norm == "/bin" || norm == "/sbin" || norm == "/etc" || norm == "/var") return true;
+    return false;
+}
+
+std::filesystem::path resolve_default_workdir(const std::string& explicit_workdir,
+                                              const std::string& saved_last_dir) {
+    std::error_code ec;
+    if (!explicit_workdir.empty()) {
+        std::filesystem::path p(explicit_workdir);
+        if (std::filesystem::exists(p, ec) && std::filesystem::is_directory(p, ec)) {
+            return p;
+        }
+    }
+
+    if (!saved_last_dir.empty()) {
+        std::filesystem::path p(saved_last_dir);
+        if (!is_unsuitable_default_workdir(p) &&
+            std::filesystem::exists(p, ec) && std::filesystem::is_directory(p, ec)) {
+            return p;
+        }
+    }
+
+    std::filesystem::path cwd = std::filesystem::current_path(ec);
+    if (!ec && !cwd.empty() && !is_unsuitable_default_workdir(cwd) &&
+        std::filesystem::exists(cwd, ec) && std::filesystem::is_directory(cwd, ec)) {
+        return cwd;
+    }
+
+#ifdef _WIN32
+    std::string profile = get_env_str("USERPROFILE");
+    if (!profile.empty()) {
+        std::filesystem::path docs = std::filesystem::path(profile) / "Documents";
+        if (std::filesystem::exists(docs, ec) && std::filesystem::is_directory(docs, ec)) {
+            return docs;
+        }
+        std::filesystem::path home(profile);
+        if (std::filesystem::exists(home, ec) && std::filesystem::is_directory(home, ec)) {
+            return home;
+        }
+    }
+    std::filesystem::path cdrive("C:\\");
+    if (std::filesystem::exists(cdrive, ec)) return cdrive;
+#else
+    std::string home = get_env_str("HOME");
+    if (!home.empty()) {
+        std::filesystem::path docs = std::filesystem::path(home) / "Documents";
+        if (std::filesystem::exists(docs, ec) && std::filesystem::is_directory(docs, ec)) {
+            return docs;
+        }
+        std::filesystem::path hp(home);
+        if (std::filesystem::exists(hp, ec) && std::filesystem::is_directory(hp, ec)) {
+            return hp;
+        }
+    }
+#endif
+    return cwd.empty() ? std::filesystem::path(".") : cwd;
 }
 
 std::filesystem::path default_config_path() {
@@ -242,7 +359,7 @@ AppConfig load_config(const std::filesystem::path& path) {
     if (auto am = approval_mode_from_string(j.get("approval_mode").as_string_or("suggest"))) {
         cfg.approval_mode = *am;
     }
-    cfg.max_tool_rounds = static_cast<int>(j.get("max_tool_rounds").as_int(20));
+    cfg.max_tool_rounds = static_cast<int>(j.get("max_tool_rounds").as_int(25));
     if (cfg.max_tool_rounds < 1) cfg.max_tool_rounds = 1;
     if (cfg.max_tool_rounds > 100) cfg.max_tool_rounds = 100;
 
@@ -251,6 +368,22 @@ AppConfig load_config(const std::filesystem::path& path) {
     if (cfg.command_timeout_sec > 600) cfg.command_timeout_sec = 600;
 
     cfg.allow_outside_workspace = j.get("allow_outside_workspace").as_bool(false);
+    if (j.contains("filesystem_scope")) {
+        if (auto fs = filesystem_scope_from_string(j.get("filesystem_scope").as_string_or("project"))) {
+            cfg.filesystem_scope = *fs;
+            cfg.allow_outside_workspace = (*fs == FilesystemScope::FullPc);
+        }
+    } else if (cfg.allow_outside_workspace) {
+        cfg.filesystem_scope = FilesystemScope::FullPc;
+    }
+
+    if (j.get("allowed_folders").is_array()) {
+        for (const auto& item : j.get("allowed_folders").as_array()) {
+            if (item.is_string() && !item.as_string().empty()) {
+                cfg.allowed_folders.push_back(item.as_string());
+            }
+        }
+    }
     return cfg;
 }
 
@@ -285,6 +418,14 @@ bool save_config(const AppConfig& cfg, const std::filesystem::path& path, std::s
     j.set("timezone", cfg.timezone);
     if (!cfg.last_project_dir.empty()) j.set("last_project_dir", cfg.last_project_dir);
     j.set("approval_mode", approval_mode_to_string(cfg.approval_mode));
+    j.set("filesystem_scope", filesystem_scope_to_string(cfg.filesystem_scope));
+    if (!cfg.allowed_folders.empty()) {
+        Json af = Json::array();
+        for (const auto& f : cfg.allowed_folders) {
+            if (!f.empty()) af.push_back(f);
+        }
+        j.set("allowed_folders", std::move(af));
+    }
     j.set("max_tool_rounds", cfg.max_tool_rounds);
     j.set("command_timeout_sec", cfg.command_timeout_sec);
     j.set("allow_outside_workspace", cfg.allow_outside_workspace);

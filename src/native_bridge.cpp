@@ -106,7 +106,8 @@ struct DcHandle {
         : config_path(std::move(cfg_path)),
           cfg(std::move(initial_cfg)),
           api(cfg),
-          tools(std::move(workdir), cfg.approval_mode, cfg.allow_outside_workspace, cfg.command_timeout_sec),
+          tools(std::move(workdir), cfg.approval_mode, cfg.allow_outside_workspace,
+                cfg.command_timeout_sec, cfg.filesystem_scope, cfg.allowed_folders),
           session(api, tools) {
         api.set_token_refresh_callback([this](const AppConfig& updated) {
             std::lock_guard<std::mutex> lock(state_mutex);
@@ -274,14 +275,43 @@ struct DcHandle {
         out.set("timezone", cfg.timezone);
         out.set("approvalMode", approval_mode_to_string(tools.approval_mode()));
         out.set("allowOutsideWorkspace", tools.allow_outside_workspace());
+        out.set("filesystemScope", filesystem_scope_to_string(tools.filesystem_scope()));
+        out.set("accessScopeLabel", tools.describe_access_scope());
+        Json af = Json::array();
+        for (const auto& f : tools.allowed_folders()) af.push_back(f);
+        out.set("allowedFolders", std::move(af));
         out.set("maxToolRounds", cfg.max_tool_rounds);
         out.set("commandTimeoutSec", cfg.command_timeout_sec);
         out.set("workdir", tools.workspace_root().string());
         out.set("configPath", config_path.string());
+        McpDiagnostics diag = session.mcp_diagnostics();
         out.set("mcpActive", session.is_native_mcp_active());
+        out.set("mcpState", diag.state);
+        out.set("mcpSseConnected", diag.sse_connected);
+        out.set("mcpToolsListed", diag.tools_listed);
         out.set("mcpServerId", session.mcp_server_id());
         out.set("mcpNote", mcp_note);
+        out.set("mcpDiagnostics", diag.to_json());
         return out;
+    }
+
+    void emit_mcp_status_event(const McpDiagnostics& d, const std::string& note) {
+        Json st = Json::object();
+        st.set("event", "mcp_status");
+        st.set("active", d.running);
+        st.set("state", d.state);
+        st.set("sseConnected", d.sse_connected);
+        st.set("handshakeCompleted", d.handshake_completed);
+        st.set("toolsListed", d.tools_listed);
+        st.set("initializeCount", d.initialize_count);
+        st.set("toolsListCount", d.tools_list_count);
+        st.set("toolCallCount", d.tool_call_count);
+        st.set("lastSseStatus", d.last_sse_status);
+        st.set("lastResultStatus", d.last_result_status);
+        st.set("lastError", d.last_error);
+        st.set("serverId", d.server_id);
+        st.set("note", note);
+        emit_event(st);
     }
 
     void start_mcp_bridge_internal() {
@@ -310,17 +340,20 @@ struct DcHandle {
                     }
                 }
                 emit_event(ev);
+            },
+            [this](const McpDiagnostics& diag) {
+                std::string cur_note;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex);
+                    cur_note = mcp_note;
+                }
+                emit_mcp_status_event(diag, cur_note);
             });
         {
             std::lock_guard<std::mutex> lock(state_mutex);
             mcp_note = note;
         }
-        Json st = Json::object();
-        st.set("event", "mcp_status");
-        st.set("active", session.is_native_mcp_active());
-        st.set("serverId", session.mcp_server_id());
-        st.set("note", note);
-        emit_event(st);
+        emit_mcp_status_event(session.mcp_diagnostics(), note);
     }
 
     Json handle_command(const Json& req) {
@@ -364,6 +397,14 @@ struct DcHandle {
                 if (req.contains("allowOutsideWorkspace")) {
                     cfg.allow_outside_workspace = req.get("allowOutsideWorkspace").as_bool(false);
                     tools.set_allow_outside_workspace(cfg.allow_outside_workspace);
+                    cfg.filesystem_scope = tools.filesystem_scope();
+                }
+                if (req.contains("filesystemScope")) {
+                    if (auto fs = filesystem_scope_from_string(req.get("filesystemScope").as_string_or(""))) {
+                        cfg.filesystem_scope = *fs;
+                        tools.set_filesystem_scope(*fs);
+                        cfg.allow_outside_workspace = tools.allow_outside_workspace();
+                    }
                 }
                 if (req.contains("maxToolRounds")) {
                     cfg.max_tool_rounds = std::clamp(static_cast<int>(req.get("maxToolRounds").as_int(20)), 1, 100);
@@ -448,11 +489,70 @@ struct DcHandle {
             {
                 std::lock_guard<std::mutex> lock(state_mutex);
                 cfg.allow_outside_workspace = allow;
+                cfg.filesystem_scope = tools.filesystem_scope();
                 save_config(cfg, config_path);
             }
             Json out = Json::object();
             out.set("ok", true);
-            out.set("allowOutsideWorkspace", allow);
+            out.set("allowOutsideWorkspace", tools.allow_outside_workspace());
+            out.set("filesystemScope", filesystem_scope_to_string(tools.filesystem_scope()));
+            out.set("accessScopeLabel", tools.describe_access_scope());
+            return out;
+        }
+
+        if (cmd == "set_filesystem_scope") {
+            auto sc = filesystem_scope_from_string(req.get("scope").as_string_or(""));
+            if (!sc) {
+                err.set("error", "Invalid filesystem scope (use project, allowed_folders, drive, or full_pc)");
+                return err;
+            }
+            if (req.get("allowedFolders").is_array()) {
+                std::vector<std::string> extras;
+                for (const auto& item : req.get("allowedFolders").as_array()) {
+                    if (item.is_string() && !item.as_string().empty()) extras.push_back(item.as_string());
+                }
+                tools.set_allowed_folders(extras);
+            }
+            tools.set_filesystem_scope(*sc);
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.filesystem_scope = *sc;
+                cfg.allow_outside_workspace = tools.allow_outside_workspace();
+                cfg.allowed_folders = tools.allowed_folders();
+                save_config(cfg, config_path);
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("filesystemScope", filesystem_scope_to_string(tools.filesystem_scope()));
+            out.set("allowOutsideWorkspace", tools.allow_outside_workspace());
+            out.set("accessScopeLabel", tools.describe_access_scope());
+            Json af = Json::array();
+            for (const auto& f : tools.allowed_folders()) af.push_back(f);
+            out.set("allowedFolders", std::move(af));
+            return out;
+        }
+
+        if (cmd == "get_mcp_diagnostics") {
+            McpDiagnostics diag = session.mcp_diagnostics();
+            Json out = diag.to_json();
+            out.set("ok", true);
+            out.set("workdir", tools.workspace_root().string());
+            out.set("filesystemScope", filesystem_scope_to_string(tools.filesystem_scope()));
+            out.set("accessScopeLabel", tools.describe_access_scope());
+            out.set("approvalMode", approval_mode_to_string(tools.approval_mode()));
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                out.set("note", mcp_note);
+            }
+            return out;
+        }
+
+        if (cmd == "list_drives") {
+            Json out = Json::object();
+            out.set("ok", true);
+            Json arr = Json::array();
+            for (const auto& d : LocalToolExecutor::enumerate_system_drives()) arr.push_back(d);
+            out.set("drives", std::move(arr));
             return out;
         }
 
@@ -947,10 +1047,15 @@ struct DcHandle {
 
         if (cmd == "start_mcp_bridge") {
             start_mcp_bridge_internal();
+            McpDiagnostics diag = session.mcp_diagnostics();
             Json out = Json::object();
             out.set("ok", true);
             out.set("active", session.is_native_mcp_active());
+            out.set("state", diag.state);
+            out.set("sseConnected", diag.sse_connected);
+            out.set("toolsListed", diag.tools_listed);
             out.set("serverId", session.mcp_server_id());
+            out.set("diagnostics", diag.to_json());
             {
                 std::lock_guard<std::mutex> lock(state_mutex);
                 out.set("note", mcp_note);
@@ -1316,7 +1421,8 @@ struct DcHandle {
             std::string cwd = req.get("cwd").as_string_or(".");
             int timeout_sec = static_cast<int>(req.get("timeoutSec").as_int(60));
             LocalToolExecutor direct_exec(tools.workspace_root(), ApprovalMode::FullAuto,
-                                          tools.allow_outside_workspace(), timeout_sec);
+                                          tools.allow_outside_workspace(), timeout_sec,
+                                          tools.filesystem_scope(), tools.allowed_folders());
             Json args = Json::object();
             args.set("command", command);
             args.set("cwd", cwd);
@@ -1346,7 +1452,7 @@ struct DcHandle {
 extern "C" {
 
 DUSTCODE_API const char* dc_version(void) {
-    return "2.1.0";
+    return "2.2.0";
 }
 
 DUSTCODE_API DcHandle* dc_create(const char* config_path_utf8, const char* workdir_utf8) {
@@ -1357,16 +1463,10 @@ DUSTCODE_API DcHandle* dc_create(const char* config_path_utf8, const char* workd
         AppConfig loaded = load_config(cfg_path);
         apply_env_overrides(loaded);
 
-        std::filesystem::path wd;
-        std::error_code ec;
-        if (workdir_utf8 && *workdir_utf8 && std::filesystem::exists(workdir_utf8, ec) &&
-            std::filesystem::is_directory(workdir_utf8, ec)) {
-            wd = std::filesystem::path(workdir_utf8);
-        } else if (!loaded.last_project_dir.empty() && std::filesystem::exists(loaded.last_project_dir, ec) &&
-                   std::filesystem::is_directory(loaded.last_project_dir, ec)) {
-            wd = std::filesystem::path(loaded.last_project_dir);
-        } else {
-            wd = std::filesystem::current_path(ec);
+        std::string explicit_wd = (workdir_utf8 && *workdir_utf8) ? std::string(workdir_utf8) : std::string();
+        std::filesystem::path wd = resolve_default_workdir(explicit_wd, loaded.last_project_dir);
+        if (!loaded.last_project_dir.empty() && is_unsuitable_default_workdir(loaded.last_project_dir)) {
+            loaded.last_project_dir = wd.string();
         }
 
         return new DcHandle(std::move(cfg_path), std::move(loaded), std::move(wd));

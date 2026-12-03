@@ -22,6 +22,14 @@ public abstract class ObservableObject : INotifyPropertyChanged
     }
 }
 
+
+public sealed class AccessScopeOption
+{
+    public string Value { get; init; } = "project";
+    public string Label { get; init; } = "Project Folder";
+    public override string ToString() => Label;
+}
+
 public sealed class WorkspaceItem
 {
     public string SId { get; init; } = "";

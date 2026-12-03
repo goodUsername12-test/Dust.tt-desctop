@@ -117,7 +117,14 @@
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="*" />
                                 </Grid.RowDefinitions>
-                                <TextBlock Grid.Row="0" Text="{Binding PodStatusText}" FontSize="11" Foreground="{StaticResource AccentBlue}" TextWrapping="Wrap" Margin="0,0,0,6" />
+                                <Grid Grid.Row="0" Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{Binding PodStatusText}" FontSize="11" Foreground="{StaticResource AccentBlue}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    <Button Grid.Column="1" Content="Refresh" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,3" Margin="6,0,0,0" Click="BtnRefreshPods_Click" />
+                                </Grid>
                                 <ListBox Grid.Row="1" ItemsSource="{Binding Pods}" SelectedItem="{Binding SelectedPod}"
                                          Style="{StaticResource DarkListBox}" Margin="0,0,0,6">
                                     <ListBox.ItemTemplate>
@@ -182,6 +189,7 @@
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
                                     <RowDefinition Height="*" />
                                 </Grid.RowDefinitions>
                                 <Grid Grid.Row="0" Margin="0,0,0,6">
@@ -192,10 +200,19 @@
                                     <Button Grid.Column="0" Content="Open Project Folder..." Style="{StaticResource SecondaryButton}" FontSize="11" Click="BtnOpenFolder_Click" />
                                     <Button Grid.Column="1" Content="Reload" Style="{StaticResource SecondaryButton}" FontSize="11" Margin="4,0,0,0" Click="BtnReloadFiles_Click" />
                                 </Grid>
-                                <TextBox Grid.Row="1" Text="{Binding FileFilterText, UpdateSourceTrigger=PropertyChanged}"
+                                <Border Grid.Row="1" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}"
+                                        BorderThickness="1" CornerRadius="6" Padding="7,5" Margin="0,0,0,6">
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding ProjectRoot}" FontFamily="Consolas" FontSize="10.5"
+                                                   Foreground="{StaticResource TextPrimary}" TextTrimming="CharacterEllipsis" ToolTip="{Binding ProjectRoot}" />
+                                        <TextBlock Text="{Binding AccessScopeLabel}" FontSize="10" Foreground="{StaticResource AccentAmber}"
+                                                   TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+                                    </StackPanel>
+                                </Border>
+                                <TextBox Grid.Row="2" Text="{Binding FileFilterText, UpdateSourceTrigger=PropertyChanged}"
                                          Style="{StaticResource DarkTextBox}" FontSize="12" Margin="0,0,0,6"
                                          ToolTip="Filter project files" />
-                                <ListBox Grid.Row="2" ItemsSource="{Binding ProjectFiles}" Style="{StaticResource DarkListBox}"
+                                <ListBox Grid.Row="3" ItemsSource="{Binding ProjectFiles}" Style="{StaticResource DarkListBox}"
                                          MouseDoubleClick="LstFiles_MouseDoubleClick">
                                     <ListBox.ItemTemplate>
                                         <DataTemplate>
@@ -228,8 +245,14 @@
                                 <Border Grid.Row="0" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}"
                                         BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,8">
                                     <StackPanel>
-                                        <TextBlock Text="Local Coding Bridge" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource AccentGreen}" />
-                                        <TextBlock Text="{Binding McpStatusText}" FontSize="11" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                        <TextBlock Text="Local PC MCP Bridge" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource AccentGreen}" />
+                                        <TextBlock Text="{Binding McpStatusText}" FontSize="11" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                        <TextBlock Text="{Binding McpDiagnosticsSummary}" FontFamily="Consolas" FontSize="9.5"
+                                                   Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,4,0,6" />
+                                        <StackPanel Orientation="Horizontal">
+                                            <Button Content="Reconnect MCP" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,3" Margin="0,0,6,0" Click="BtnReconnectMcp_Click" />
+                                            <Button Content="Copy Diag" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,3" Click="BtnCopyDiagnostics_Click" />
+                                        </StackPanel>
                                     </StackPanel>
                                 </Border>
                                 <ListBox Grid.Row="1" ItemsSource="{Binding WorkspaceTools}" Style="{StaticResource DarkListBox}">
@@ -285,8 +308,15 @@
 
                             <StackPanel Margin="0,0,8,4">
                                 <TextBlock Text="Coding Mode" FontSize="10" Foreground="{StaticResource TextMuted}" Margin="2,0,0,2" />
-                                <ComboBox Width="110" ItemsSource="{Binding ApprovalModes}" SelectedItem="{Binding ApprovalMode}"
+                                <ComboBox Width="108" ItemsSource="{Binding ApprovalModes}" SelectedItem="{Binding ApprovalMode}"
                                           Style="{StaticResource DarkComboBox}" />
+                            </StackPanel>
+
+                            <StackPanel Margin="0,0,8,4">
+                                <TextBlock Text="PC File Access" FontSize="10" Foreground="{StaticResource TextMuted}" Margin="2,0,0,2" />
+                                <ComboBox Width="148" ItemsSource="{Binding AccessScopes}" SelectedItem="{Binding SelectedAccessScope}"
+                                          Style="{StaticResource DarkComboBox}"
+                                          ToolTip="Choose whether Dust can access only the open Project Folder, Whole Drive, or Full PC (All Drives)" />
                             </StackPanel>
 
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" Margin="4,0,0,4">
@@ -304,10 +334,10 @@
                                        Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
                                 <CheckBox Content="Show Thinking" IsChecked="{Binding ShowThoughtsByDefault}"
-                                          Foreground="{StaticResource TextSecondary}" FontSize="11" Margin="0,0,12,0" VerticalAlignment="Center" />
-                                <CheckBox Content="Allow Outside Folder" IsChecked="{Binding AllowOutsideWorkspace}"
-                                          Foreground="{StaticResource TextSecondary}" FontSize="11" VerticalAlignment="Center"
-                                          Click="ChkAllowOutside_Click" />
+                                          Foreground="{StaticResource TextSecondary}" FontSize="11" Margin="0,0,10,0" VerticalAlignment="Center" />
+                                <CheckBox Content="Full PC Access" IsChecked="{Binding AllowOutsideWorkspace}"
+                                          Foreground="{StaticResource AccentAmber}" FontSize="11" VerticalAlignment="Center"
+                                          Click="ChkAllowOutside_Click" ToolTip="Shortcut toggle for Full PC (All Drives) file access" />
                             </StackPanel>
                         </Grid>
                     </StackPanel>
@@ -548,7 +578,7 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal">
                                 <Button Content="+ Attach File" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnAttachFile_Click" />
-                                <TextBlock Text="Enter to send  |  Shift+Enter newline  |  /auto /edit /suggest /new"
+                                <TextBlock Text="Enter to send  |  Shift+Enter newline  |  /auto /edit /suggest /readonly /scope full_pc /mcp"
                                            FontSize="11" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" />
                             </StackPanel>
                             <StackPanel Grid.Column="2" Orientation="Horizontal">
@@ -657,10 +687,21 @@
 
                     <!-- Workbench Tab 4: Native Core & MCP Logs -->
                     <TabItem Header="Logs">
-                        <TextBox Margin="0,8,0,0" Text="{Binding LogsText, Mode=OneWay}" IsReadOnly="True"
-                                 Style="{StaticResource DarkTextBox}" FontFamily="Consolas" FontSize="11"
-                                 Background="#090C11" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"
-                                 VerticalScrollBarVisibility="Auto" />
+                        <Grid Margin="0,8,0,0">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,6">
+                                <Button Content="MCP Diagnostics" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="8,4" Margin="0,0,6,0" Click="BtnRefreshDiagnostics_Click" />
+                                <Button Content="Copy Diagnostics" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="8,4" Margin="0,0,6,0" Click="BtnCopyDiagnostics_Click" />
+                                <Button Content="Copy Logs" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="8,4" Click="BtnCopyLogs_Click" />
+                            </StackPanel>
+                            <TextBox Grid.Row="1" Text="{Binding LogsText, Mode=OneWay}" IsReadOnly="True"
+                                     Style="{StaticResource DarkTextBox}" FontFamily="Consolas" FontSize="11"
+                                     Background="#090C11" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"
+                                     VerticalScrollBarVisibility="Auto" />
+                        </Grid>
                     </TabItem>
                 </TabControl>
             </Border>

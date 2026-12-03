@@ -79,6 +79,7 @@ DustStreamEvent parse_stream_event(const Json& parsed, const std::string& sse_id
         if (act.contains("params") && act.get("params").is_object()) {
             dse.action_inputs_json = act.get("params").dump();
         }
+        dse.action_server_id = act.get("mcpServerId").as_string_or("");
     }
     if (data.get("metadata").is_object()) {
         const Json& meta = data.get("metadata");
@@ -87,6 +88,9 @@ DustStreamEvent parse_stream_event(const Json& parsed, const std::string& sse_id
         }
         dse.action_server_name = meta.get("mcpServerDisplayName").as_string_or(
             meta.get("mcpServerName").as_string_or(""));
+        if (dse.action_server_id.empty()) {
+            dse.action_server_id = meta.get("mcpServerId").as_string_or("");
+        }
     }
     if (dse.action_name.empty()) {
         dse.action_name = data.get("toolName").as_string_or("");
@@ -228,7 +232,7 @@ HttpRequest DustApiClient::make_request(const std::string& method, const std::st
     req.url = snap.api_base_url() + path;
     req.headers["Authorization"] = "Bearer " + snap.access_token;
     req.headers["Accept"] = "application/json";
-    req.headers["User-Agent"] = "DustCode Desktop/2.1.0";
+    req.headers["User-Agent"] = "DustCode Desktop/2.2.0";
     if (!body.empty()) {
         req.headers["Content-Type"] = "application/json";
         req.body = body;
@@ -1010,36 +1014,76 @@ DustApiResult DustApiClient::list_spaces(std::vector<SpaceInfo>& out_spaces, boo
     DustApiResult res;
     out_spaces.clear();
     AppConfig snap = config();
-    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/spaces";
+    std::string base = "/api/v1/w/" + url_encode(snap.workspace_id) + "/spaces";
+
+    auto parse_into = [&](const std::string& body, std::vector<SpaceInfo>& dest, Json* data_out, std::string& perr) -> bool {
+        auto parsed = Json::parse(body, &perr);
+        if (!parsed || !parsed->is_object()) return false;
+        const Json& arr = parsed->get("spaces");
+        if (arr.is_array()) {
+            for (const auto& s : arr.as_array()) {
+                if (!s.is_object()) continue;
+                SpaceInfo si;
+                si.sid = s.get("sId").as_string_or("");
+                si.name = s.get("name").as_string_or(si.sid);
+                si.kind = s.get("kind").as_string_or("regular");
+                si.is_restricted = s.get("isRestricted").as_bool(false);
+                if (si.sid.empty()) continue;
+                bool dup = false;
+                for (const auto& ex : dest) {
+                    if (ex.sid == si.sid) { dup = true; break; }
+                }
+                if (!dup) dest.push_back(std::move(si));
+            }
+        }
+        if (data_out) *data_out = std::move(*parsed);
+        return true;
+    };
+
+    std::vector<std::string> attempts;
     if (include_projects) {
-        path += "?kinds=system,global,regular,project";
+        attempts.push_back(base + "?kinds=system,global,regular,project");
+        attempts.push_back(base + "?kinds=global,regular,project");
+        attempts.push_back(base + "?kinds=project");
+    } else {
+        attempts.push_back(base);
     }
-    HttpResponse resp = execute_with_auth_retry("GET", path);
-    res.status_code = resp.status_code;
-    if (!resp.ok()) {
-        res.error = extract_api_error(resp);
-        return res;
-    }
-    std::string parse_err;
-    auto parsed = Json::parse(resp.body, &parse_err);
-    if (!parsed || !parsed->is_object()) {
-        res.error = "Invalid JSON from list_spaces: " + parse_err;
-        return res;
-    }
-    const Json& arr = parsed->get("spaces");
-    if (arr.is_array()) {
-        for (const auto& s : arr.as_array()) {
-            if (!s.is_object()) continue;
-            SpaceInfo si;
-            si.sid = s.get("sId").as_string_or("");
-            si.name = s.get("name").as_string_or(si.sid);
-            si.kind = s.get("kind").as_string_or("regular");
-            si.is_restricted = s.get("isRestricted").as_bool(false);
-            if (!si.sid.empty()) out_spaces.push_back(std::move(si));
+
+    HttpResponse last_resp;
+    bool got_ok = false;
+    for (size_t i = 0; i < attempts.size(); ++i) {
+        HttpResponse resp = execute_with_auth_retry("GET", attempts[i]);
+        last_resp = resp;
+        res.status_code = resp.status_code;
+        if (resp.ok()) {
+            std::string perr;
+            if (!parse_into(resp.body, out_spaces, &res.data, perr)) {
+                res.error = "Invalid JSON from list_spaces: " + perr;
+                return res;
+            }
+            got_ok = true;
+            // If we had to fall back to ?kinds=project only, also merge default non-project spaces.
+            if (include_projects && i == 2) {
+                HttpResponse def_resp = execute_with_auth_retry("GET", base);
+                if (def_resp.ok()) {
+                    std::string ignore_err;
+                    parse_into(def_resp.body, out_spaces, nullptr, ignore_err);
+                }
+            }
+            break;
+        }
+        // Only fall back when the server rejected the kinds parameter (400/403)
+        if (resp.status_code != 400 && resp.status_code != 403) {
+            break;
         }
     }
+
+    if (!got_ok) {
+        res.error = extract_api_error(last_resp);
+        return res;
+    }
+
     res.ok = true;
-    res.data = std::move(*parsed);
     return res;
 }
 
@@ -1516,7 +1560,8 @@ DustApiResult DustApiClient::mcp_stream_requests(
     const std::string& server_id,
     std::string& last_event_id,
     const std::function<bool(const std::string& event_id, const Json& payload)>& on_request,
-    std::atomic<bool>* cancel_flag) const {
+    std::atomic<bool>* cancel_flag,
+    const std::function<void(int status_code)>& on_connected) const {
     DustApiResult res;
     ensure_fresh_token();
     AppConfig snap = config();
@@ -1530,8 +1575,13 @@ DustApiResult DustApiClient::mcp_stream_requests(
     req.headers["Cache-Control"] = "no-cache";
     req.cancel_flag = cancel_flag;
 
+    bool notified_connected = false;
+    bool got_done = false;
     SseParser parser([&](const SseEvent& ev) -> bool {
-        if (ev.data == "done") return false;
+        if (ev.data == "done") {
+            got_done = true;
+            return false;
+        }
         auto parsed = Json::parse(ev.data);
         if (!parsed || !parsed->is_object()) return true;
         std::string eid = parsed->get("eventId").as_string_or(ev.id);
@@ -1541,14 +1591,22 @@ DustApiResult DustApiClient::mcp_stream_requests(
     });
 
     HttpResponse resp = http_.stream(req, [&](std::string_view chunk) -> bool {
+        if (!notified_connected) {
+            notified_connected = true;
+            if (on_connected) on_connected(200);
+        }
         return parser.feed(chunk);
     });
     parser.finish();
     res.status_code = resp.status_code;
+    res.ended_with_done = got_done;
     if (resp.cancelled) {
         res.ok = false;
         res.error = "MCP stream cancelled";
         return res;
+    }
+    if (resp.status_code == 401 && snap.auth_mode == AuthMode::OAuthToken && !snap.refresh_token.empty()) {
+        force_refresh_token();
     }
     if (!resp.ok()) {
         res.error = extract_api_error(resp);

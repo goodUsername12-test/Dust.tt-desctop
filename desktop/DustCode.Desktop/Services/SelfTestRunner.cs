@@ -47,7 +47,7 @@ public static class SelfTestRunner
         // 1. Verify bundled C++20 native DLL loads cleanly (even when dustcode.exe is copied alone to an empty folder!)
         string nativeVer = NativeBridge.GetVersion();
         Console.WriteLine($"Native C++20 Core version: {nativeVer}");
-        Check(nativeVer == "2.1.0", "Native C++20 core version == 2.1.0");
+        Check(nativeVer == "2.2.0", "Native C++20 core version == 2.2.0");
 
         // 2. Verify Dust model catalog completeness
         var models = DustModelCatalog.CreateDefaultModels();
@@ -304,6 +304,12 @@ public static class SelfTestRunner
             Check(rPod.GetProperty("ok").GetBoolean() && rPod.GetProperty("files").GetArrayLength() == 1 && rPod.GetProperty("conversations").GetArrayLength() == 1, "get_pod_details loads Pod conversations & files");
             var rDl = bridge.CallSync(new { cmd = "download_dust_file", fileId = "fil_p1" });
             Check(rDl.GetProperty("ok").GetBoolean() && rDl.GetProperty("content").GetString()?.Contains("Windows Pod File") == true, "download_dust_file downloads Pod file content");
+            var rScope = bridge.CallSync(new { cmd = "set_filesystem_scope", scope = "full_pc" });
+            Check(rScope.GetProperty("ok").GetBoolean() && rScope.GetProperty("filesystemScope").GetString() == "full_pc", "set_filesystem_scope switches to full_pc");
+            var rDrives = bridge.CallSync(new { cmd = "list_drives" });
+            Check(rDrives.GetProperty("ok").GetBoolean() && rDrives.GetProperty("drives").GetArrayLength() >= 1, "list_drives enumerates Windows drives");
+            var rDiag = bridge.CallSync(new { cmd = "get_mcp_diagnostics" });
+            Check(rDiag.GetProperty("ok").GetBoolean() && rDiag.TryGetProperty("state", out _), "get_mcp_diagnostics returns live telemetry");
 
             // 4. Verify WPF XAML resources, App, MainViewModel, MainWindow, and LoginDialog instantiate without any XAML/binding exceptions!
             try
@@ -312,6 +318,15 @@ public static class SelfTestRunner
                 app.InitializeComponent();
                 var vm = new MainViewModel(bridge, Dispatcher.CurrentDispatcher);
                 Check(vm.Models.Count >= 40, "MainViewModel instantiated with full Dust model catalog");
+                Check(vm.AccessScopes.Count == 3 && vm.ApprovalModes.Contains("read-only"), "MainViewModel exposes AccessScopes & read-only mode");
+                var frame = new DispatcherFrame();
+                Task loadTask = vm.LoadWorkspaceDataAsync();
+                _ = Task.WhenAny(loadTask, Task.Delay(TimeSpan.FromSeconds(15)))
+                        .ContinueWith(_ => frame.Continue = false, TaskScheduler.Default);
+                Dispatcher.PushFrame(frame);
+                Check(loadTask.IsCompletedSuccessfully, "LoadWorkspaceDataAsync completed without deadlock or exception");
+                Check(vm.Pods.Count == 1 && vm.Pods[0].Name == "Continue", "Pods remain populated after LoadWorkspaceDataAsync + ApplyConversationFilter");
+                Check(vm.PodFiles.Count == 1 && vm.PodConversations.Count == 1, "Pod details (files + conversations) loaded automatically");
                 var loginDlg = new LoginDialog(bridge);
                 Check(loginDlg != null, "LoginDialog XAML instantiated cleanly");
                 loginDlg?.Close();

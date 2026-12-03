@@ -74,11 +74,13 @@ public:
     // automatically falls back to structured autonomous tool-loop mode for Workspace API keys.
     void start_bridge(std::string* mode_note_out = nullptr,
                       McpBridge::LogCallback log_cb = nullptr,
-                      McpBridge::ToolActivityCallback tool_cb = nullptr);
+                      McpBridge::ToolActivityCallback tool_cb = nullptr,
+                      McpBridge::StatusCallback status_cb = nullptr);
     void stop_bridge();
 
     bool is_native_mcp_active() const noexcept;
     std::string mcp_server_id() const;
+    McpDiagnostics mcp_diagnostics() const;
 
     void set_agent(std::string agent_sid, std::string agent_name);
     std::string agent_sid() const { return agent_sid_; }
@@ -113,6 +115,7 @@ private:
     std::string last_event_id_;
     std::set<std::string> completed_message_ids_;
     bool fallback_preamble_sent_ = false;
+    std::string last_preamble_signature_;
 };
 
 }  // namespace dustcode

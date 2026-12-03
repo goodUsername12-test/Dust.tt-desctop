@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace dustcode {
 
@@ -43,15 +44,29 @@ public:
     explicit LocalToolExecutor(std::filesystem::path workspace_root,
                                ApprovalMode approval_mode = ApprovalMode::Suggest,
                                bool allow_outside_workspace = false,
-                               int default_timeout_sec = 60);
+                               int default_timeout_sec = 60,
+                               FilesystemScope scope = FilesystemScope::ProjectOnly,
+                               std::vector<std::string> allowed_folders = {});
 
     void set_approval_callback(ApprovalCallback cb);
     void set_approval_mode(ApprovalMode mode);
     ApprovalMode approval_mode() const;
+
     void set_allow_outside_workspace(bool allow);
     bool allow_outside_workspace() const;
+
+    void set_filesystem_scope(FilesystemScope scope);
+    FilesystemScope filesystem_scope() const;
+
+    void set_allowed_folders(std::vector<std::string> folders);
+    std::vector<std::string> allowed_folders() const;
+
     void set_workspace_root(std::filesystem::path root);
     std::filesystem::path workspace_root() const;
+
+    std::string describe_access_scope() const;
+    static std::vector<std::string> enumerate_system_drives();
+
     Json list_project_tree(size_t max_entries = 600) const;
 
     // Execute a named local tool with JSON arguments. Thread-safe.
@@ -59,12 +74,15 @@ public:
                                 const Json& args,
                                 std::atomic<bool>* cancel_flag = nullptr);
 
-    // MCP `tools/list` definitions (exact JSON Schema for Dust Client-Side MCP).
+    // MCP `tools/list` definitions (exact JSON Schema matching Dust Client-Side MCP).
     static Json mcp_tool_definitions();
-    static Json mcp_tool_definitions_for_workspace(const std::string& workspace_root_str);
+    static Json mcp_tool_definitions_for_workspace(const std::string& workspace_root_str,
+                                                   FilesystemScope scope = FilesystemScope::ProjectOnly);
+    Json mcp_tool_definitions_for_session() const;
+    std::string build_mcp_server_instructions() const;
 
-    // Concise protocol prompt for API-key fallback autonomous tool loop.
-    std::string build_fallback_tool_prompt() const;
+    // Hybrid / fallback local-PC bridge prompt.
+    std::string build_fallback_tool_prompt(bool hybrid_with_mcp = false) const;
 
     // Pure helpers (exposed for unit tests)
     static bool glob_match(std::string_view pattern, std::string_view text);
@@ -78,8 +96,10 @@ private:
     ToolExecutionResult tool_read_file(const Json& args);
     ToolExecutionResult tool_write_file(const Json& args);
     ToolExecutionResult tool_edit_file(const Json& args);
+    ToolExecutionResult tool_move_file(const Json& args);
     ToolExecutionResult tool_delete_file(const Json& args);
     ToolExecutionResult tool_list_dir(const Json& args);
+    ToolExecutionResult tool_list_drives(const Json& args);
     ToolExecutionResult tool_glob_files(const Json& args);
     ToolExecutionResult tool_grep_search(const Json& args);
     ToolExecutionResult tool_run_command(const Json& args, std::atomic<bool>* cancel_flag);
@@ -88,7 +108,9 @@ private:
     std::filesystem::path workspace_root_;
     mutable std::mutex mutex_;
     ApprovalMode approval_mode_;
+    FilesystemScope filesystem_scope_;
     bool allow_outside_workspace_;
+    std::vector<std::filesystem::path> allowed_folders_;
     int default_timeout_sec_;
     ApprovalCallback approval_cb_;
     std::set<std::string> session_always_allowed_;

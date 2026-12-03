@@ -84,7 +84,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<PendingQuestionItem> PendingQuestions { get; } = new();
     public ObservableCollection<PersonalAuthPromptItem> PendingPersonalAuths { get; } = new();
 
-    public List<string> ApprovalModes { get; } = new() { "suggest", "auto-edit", "full-auto" };
+    public List<string> ApprovalModes { get; } = new() { "read-only", "suggest", "auto-edit", "full-auto" };
+    public List<AccessScopeOption> AccessScopes { get; } = new()
+    {
+        new AccessScopeOption { Value = "project", Label = "Project Folder" },
+        new AccessScopeOption { Value = "drive", Label = "Whole Drive" },
+        new AccessScopeOption { Value = "full_pc", Label = "Full PC (All Drives)" },
+    };
 
     public bool IsAuthenticated { get => _isAuthenticated; set => SetProperty(ref _isAuthenticated, value); }
     public bool IsStreaming { get => _isStreaming; set => SetProperty(ref _isStreaming, value); }
@@ -101,6 +107,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public string RegionLabel { get => _regionLabel; set => SetProperty(ref _regionLabel, value); }
     public string ApiBaseUrl { get => _apiBaseUrl; set => SetProperty(ref _apiBaseUrl, value); }
     public string McpStatusText { get => _mcpStatusText; set => SetProperty(ref _mcpStatusText, value); }
+    public string McpState { get => _mcpState; set => SetProperty(ref _mcpState, value); }
+    public string McpDiagnosticsSummary { get => _mcpDiagnosticsSummary; set => SetProperty(ref _mcpDiagnosticsSummary, value); }
+    public string AccessScopeLabel { get => _accessScopeLabel; set => SetProperty(ref _accessScopeLabel, value); }
+    public AccessScopeOption? SelectedAccessScope
+    {
+        get => _selectedAccessScope;
+        set
+        {
+            if (SetProperty(ref _selectedAccessScope, value) && !_suppressSelectionSideEffects && value != null)
+            {
+                _ = SetFilesystemScopeAsync(value.Value);
+            }
+        }
+    }
     public string StatusBarText { get => _statusBarText; set => SetProperty(ref _statusBarText, value); }
     public string ActiveConversationId { get => _activeConversationId; set => SetProperty(ref _activeConversationId, value); }
     public string ActiveConversationTitle { get => _activeConversationTitle; set => SetProperty(ref _activeConversationTitle, value); }
@@ -270,13 +290,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         Spaces.Add(new SpaceItem { SId = "", Name = "General (No Pod)", Kind = "none" });
         _selectedSpace = Spaces[0];
+        _selectedAccessScope = AccessScopes[0];
 
         _bridge.NativeEventReceived += OnNativeEvent;
     }
 
     public async Task InitializeAsync()
     {
-        AppendLog($"DustCode Desktop 2.1.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
+        AppendLog($"DustCode Desktop 2.2.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
         await RefreshFromConfigAsync();
         await RefreshProjectTreeAsync();
     }
@@ -305,6 +326,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             ProjectRoot = GetStr(cfg, "workdir");
             ApprovalMode = GetStr(cfg, "approvalMode", "suggest");
             AllowOutsideWorkspace = GetBool(cfg, "allowOutsideWorkspace");
+            string scopeVal = GetStr(cfg, "filesystemScope", AllowOutsideWorkspace ? "full_pc" : "project");
+            SelectedAccessScope = AccessScopes.FirstOrDefault(s => s.Value == scopeVal) ?? AccessScopes[0];
+            AccessScopeLabel = GetStr(cfg, "accessScopeLabel", SelectedAccessScope.Label);
 
             string wsId = GetStr(cfg, "workspaceId");
             string wsName = GetStr(cfg, "workspaceName");
@@ -391,12 +415,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         // 2. Start Native Client-Side MCP Bridge (OAuth) or Autonomous Local Tool Bridge (API key)
         JsonElement mcp = await _bridge.CallAsync(new { cmd = "start_mcp_bridge" });
-        IsMcpActive = GetBool(mcp, "active");
-        string mcpNote = GetStr(mcp, "note");
-        McpStatusText = IsMcpActive
-            ? $"Native MCP Connected ({GetStr(mcp, "serverId")})"
-            : "Local Tool Bridge (Fallback)";
-        AppendLog(mcpNote);
+        ApplyMcpStatusJson(mcp);
+        AppendLog(GetStr(mcp, "note"));
 
         // 3. Load Agents, Spaces/Pods, Workspace Connected Tools, and Recent Conversations in parallel
         var agentsTask = _bridge.CallAsync(new { cmd = "list_agents" });
@@ -501,11 +521,27 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     _selectedPod = Pods[0];
                     RaisePropertyChanged(nameof(SelectedPod));
                 }
+                else if (Pods.Count == 0)
+                {
+                    _selectedPod = null;
+                    RaisePropertyChanged(nameof(SelectedPod));
+                    PodConversations.Clear();
+                    PodFiles.Clear();
+                    SelectedPodDescription = "";
+                }
             }
             finally
             {
                 _suppressSelectionSideEffects = false;
             }
+            AppendLog($"Loaded {Spaces.Count - 1} workspace space(s), including {Pods.Count} Pod(s).");
+        }
+        else
+        {
+            string spErr = GetStr(spacesRes, "error", "Unknown spaces error");
+            long spCode = GetLong(spacesRes, "statusCode");
+            PodStatusText = spCode > 0 ? $"Failed to load Pods (HTTP {spCode}): {spErr}" : $"Failed to load Pods: {spErr}";
+            AppendLog(PodStatusText);
         }
 
         // Populate Workspace Connected Tools (MCP Server Views)
@@ -516,8 +552,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             SId = "local_coding",
             Name = "DustCode Local Coding Tools",
             ServerType = IsMcpActive ? "client-mcp" : "local-bridge",
-            Description = "get_project_info, read_file, write_file, edit_file, delete_file, list_dir, glob_files, grep_search, run_command",
-            ToolCount = 9,
+            Description = "get_project_info, list_drives, list_dir, read_file, write_file, edit_file, move_file, delete_file, glob_files, grep_search, run_command",
+            ToolCount = 11,
         });
         if (GetBool(toolsRes, "ok") && toolsRes.TryGetProperty("tools", out var tArr))
         {
@@ -768,10 +804,28 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             case "/clear":
                 StartNewConversation();
                 return true;
+            case "/readonly":
+            case "/plan":
+                ApprovalMode = "read-only";
+                AddSystemNotice("Approval mode set to Read-Only (reads & searches allowed; writes & commands blocked).");
+                return true;
             case "/suggest":
                 ApprovalMode = "suggest";
                 AddSystemNotice("Approval mode set to Suggest (asks before edits & commands).");
                 return true;
+            case "/scope":
+            {
+                string target = string.IsNullOrWhiteSpace(arg) ? "project" : arg.Trim().ToLowerInvariant();
+                await SetFilesystemScopeAsync(target);
+                AddSystemNotice($"Filesystem access scope set to: {AccessScopeLabel}");
+                return true;
+            }
+            case "/mcp":
+            {
+                string diag = await RefreshMcpDiagnosticsAsync();
+                AddSystemNotice(diag);
+                return true;
+            }
             case "/edit":
             case "/auto-edit":
                 ApprovalMode = "auto-edit";
@@ -875,6 +929,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (GetBool(r, "ok"))
         {
             ProjectRoot = GetStr(r, "workdir", folderPath);
+            await RefreshMcpDiagnosticsAsync();
             SelectedFilePath = "";
             EditorContent = "";
             EditorDirty = false;
@@ -891,7 +946,194 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public async Task ToggleAllowOutsideAsync(bool allow)
     {
         AllowOutsideWorkspace = allow;
-        await _bridge.CallAsync(new { cmd = "set_allow_outside", allow });
+        JsonElement r = await _bridge.CallAsync(new { cmd = "set_allow_outside", allow });
+        if (GetBool(r, "ok"))
+        {
+            string sc = GetStr(r, "filesystemScope", allow ? "full_pc" : "project");
+            AccessScopeLabel = GetStr(r, "accessScopeLabel", sc);
+            _suppressSelectionSideEffects = true;
+            try
+            {
+                SelectedAccessScope = AccessScopes.FirstOrDefault(s => s.Value == sc) ?? AccessScopes[0];
+            }
+            finally
+            {
+                _suppressSelectionSideEffects = false;
+            }
+        }
+    }
+
+    public async Task SetFilesystemScopeAsync(string scope)
+    {
+        JsonElement r = await _bridge.CallAsync(new { cmd = "set_filesystem_scope", scope });
+        if (!GetBool(r, "ok"))
+        {
+            StatusBarText = "Scope update failed: " + GetStr(r, "error");
+            return;
+        }
+        string sc = GetStr(r, "filesystemScope", scope);
+        AllowOutsideWorkspace = GetBool(r, "allowOutsideWorkspace");
+        AccessScopeLabel = GetStr(r, "accessScopeLabel", sc);
+        _suppressSelectionSideEffects = true;
+        try
+        {
+            SelectedAccessScope = AccessScopes.FirstOrDefault(s => s.Value == sc) ?? AccessScopes[0];
+        }
+        finally
+        {
+            _suppressSelectionSideEffects = false;
+        }
+        AppendLog($"Filesystem access scope updated: {AccessScopeLabel}");
+        StatusBarText = $"Access scope: {AccessScopeLabel}";
+    }
+
+    public async Task RefreshPodsAsync()
+    {
+        if (!IsAuthenticated) return;
+        PodStatusText = "Loading Pods...";
+        JsonElement spacesRes = await _bridge.CallAsync(new { cmd = "list_spaces" });
+        if (!GetBool(spacesRes, "ok") || !spacesRes.TryGetProperty("spaces", out var sArr))
+        {
+            string spErr = GetStr(spacesRes, "error", "Failed to fetch spaces");
+            long spCode = GetLong(spacesRes, "statusCode");
+            PodStatusText = spCode > 0 ? $"Failed to load Pods (HTTP {spCode}): {spErr}" : $"Failed to load Pods: {spErr}";
+            AppendLog(PodStatusText);
+            return;
+        }
+
+        _suppressSelectionSideEffects = true;
+        try
+        {
+            string prevSpaceId = SelectedSpace?.SId ?? "";
+            string prevPodId = SelectedPod?.SId ?? "";
+            Spaces.Clear();
+            Pods.Clear();
+            Spaces.Add(new SpaceItem { SId = "", Name = "General (No Pod)", Kind = "none" });
+            foreach (var s in sArr.EnumerateArray())
+            {
+                string kind = GetStr(s, "kind");
+                var item = new SpaceItem
+                {
+                    SId = GetStr(s, "sId"),
+                    Name = GetStr(s, "name"),
+                    Kind = kind,
+                    IsRestricted = GetBool(s, "isRestricted"),
+                };
+                if (kind == "project")
+                {
+                    Spaces.Add(item);
+                    Pods.Add(item);
+                }
+                else if (kind == "regular" || kind == "global")
+                {
+                    Spaces.Add(item);
+                }
+            }
+            SelectedSpace = Spaces.FirstOrDefault(x => x.SId == prevSpaceId) ?? Spaces[0];
+            _selectedPod = Pods.FirstOrDefault(p => p.SId == prevPodId) ?? Pods.FirstOrDefault();
+            RaisePropertyChanged(nameof(SelectedPod));
+            PodStatusText = Pods.Count > 0
+                ? $"{Pods.Count} Pod(s) available in this workspace"
+                : "No Pods found in this workspace.";
+        }
+        finally
+        {
+            _suppressSelectionSideEffects = false;
+        }
+
+        if (_selectedPod != null)
+        {
+            await LoadPodDetailsAsync(_selectedPod);
+        }
+        else
+        {
+            PodConversations.Clear();
+            PodFiles.Clear();
+            SelectedPodDescription = "";
+        }
+    }
+
+    public async Task ReconnectMcpAsync()
+    {
+        if (!IsAuthenticated) return;
+        StatusBarText = "Reconnecting local MCP bridge...";
+        JsonElement mcp = await _bridge.CallAsync(new { cmd = "start_mcp_bridge" });
+        ApplyMcpStatusJson(mcp);
+        AppendLog("Reconnected MCP: " + GetStr(mcp, "note"));
+        await RefreshMcpDiagnosticsAsync();
+        StatusBarText = McpStatusText;
+    }
+
+    public async Task<string> RefreshMcpDiagnosticsAsync()
+    {
+        JsonElement d = await _bridge.CallAsync(new { cmd = "get_mcp_diagnostics" });
+        if (!GetBool(d, "ok")) return "Failed to read MCP diagnostics.";
+        ApplyMcpStatusJson(d);
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"MCP State: {GetStr(d, "state", "disconnected")}");
+        sb.AppendLine($"Server ID: {GetStr(d, "serverId", "(none)")}");
+        sb.AppendLine($"SSE Connected: {GetBool(d, "sseConnected")} (HTTP {GetLong(d, "lastSseStatus")})");
+        sb.AppendLine($"Handshake / tools/list: init={GetLong(d, "initializeCount")}, tools/list={GetLong(d, "toolsListCount")}, calls={GetLong(d, "toolCallCount")} (last /results HTTP {GetLong(d, "lastResultStatus")})");
+        sb.AppendLine($"Workspace: {GetStr(d, "workdir")}");
+        sb.AppendLine($"Access Scope: {GetStr(d, "accessScopeLabel")}");
+        sb.AppendLine($"Approval Mode: {GetStr(d, "approvalMode")}");
+        string lastErr = GetStr(d, "lastError");
+        if (!string.IsNullOrEmpty(lastErr)) sb.AppendLine($"Last Error: {lastErr}");
+        if (d.TryGetProperty("recentEvents", out var evs) && evs.ValueKind == JsonValueKind.Array && evs.GetArrayLength() > 0)
+        {
+            sb.AppendLine("Recent MCP Wire Events:");
+            foreach (var item in evs.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String) sb.AppendLine("  " + item.GetString());
+            }
+        }
+        string summary = sb.ToString().Trim();
+        McpDiagnosticsSummary = summary;
+        return summary;
+    }
+
+    private void ApplyMcpStatusJson(JsonElement ev)
+    {
+        string state = GetStr(ev, "state", GetBool(ev, "active") ? "registered" : "disconnected");
+        string sid = GetStr(ev, "serverId");
+        bool sseOk = GetBool(ev, "sseConnected");
+        bool toolsOk = GetBool(ev, "toolsListed");
+        long initCnt = GetLong(ev, "initializeCount");
+        long listCnt = GetLong(ev, "toolsListCount");
+        long callCnt = GetLong(ev, "toolCallCount");
+        string lastErr = GetStr(ev, "lastError");
+
+        McpState = state;
+        IsMcpActive = GetBool(ev, "active") || GetBool(ev, "running");
+
+        if (state == "active" || toolsOk)
+        {
+            McpStatusText = callCnt > 0
+                ? $"Native MCP Active (11 tools, {callCnt} calls)"
+                : "Native MCP Active (11 local tools connected)";
+        }
+        else if (state == "listening" || sseOk)
+        {
+            McpStatusText = "MCP Listening + Hybrid Local Bridge Armed";
+        }
+        else if (state == "registered")
+        {
+            McpStatusText = "MCP Registered (Connecting SSE...)";
+        }
+        else if (state == "error")
+        {
+            McpStatusText = "MCP Error — Hybrid Local Bridge Active";
+        }
+        else
+        {
+            McpStatusText = "Local Tool Bridge Active";
+        }
+
+        McpDiagnosticsSummary = $"State: {state} | SSE: {(sseOk ? "OK" : "pending")} | init: {initCnt} | tools/list: {listCnt} | calls: {callCnt}" +
+            (string.IsNullOrEmpty(sid) ? "" : $"
+Server: {sid}") +
+            (string.IsNullOrEmpty(lastErr) ? "" : $"
+Error: {lastErr}");
     }
 
     public async Task RefreshProjectTreeAsync()
@@ -930,9 +1172,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void ApplyConversationFilter()
     {
-        Pods.Clear();
-        PodConversations.Clear();
-        PodFiles.Clear();
         Conversations.Clear();
         string q = _conversationFilterText.Trim();
         foreach (var item in _allConversations)
@@ -1189,6 +1428,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         await _bridge.CallAsync(new { cmd = "logout" });
         Workspaces.Clear();
         Agents.Clear();
+        Spaces.Clear();
+        Spaces.Add(new SpaceItem { SId = "", Name = "General (No Pod)", Kind = "none" });
+        SelectedSpace = Spaces[0];
+        Pods.Clear();
+        PodConversations.Clear();
+        PodFiles.Clear();
+        SelectedPod = null;
+        SelectedPodDescription = "";
+        PodStatusText = "Signed out.";
         WorkspaceTools.Clear();
         Conversations.Clear();
         _allConversations.Clear();
@@ -1382,11 +1630,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 break;
 
             case "mcp_status":
-                IsMcpActive = GetBool(ev, "active");
-                McpStatusText = IsMcpActive
-                    ? $"Native MCP Connected ({GetStr(ev, "serverId")})"
-                    : "Local Tool Bridge (Fallback)";
-                AppendLog(GetStr(ev, "note"));
+                ApplyMcpStatusJson(ev);
                 break;
 
             case "log":

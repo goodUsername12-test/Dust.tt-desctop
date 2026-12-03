@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace dustcode {
 
@@ -14,9 +15,17 @@ enum class AuthMode {
 };
 
 enum class ApprovalMode {
-    Suggest,   // Auto-allow read-only tools; ask before writes, edits, deletes, commands
-    AutoEdit,  // Auto-allow reads + workspace writes/edits; ask before deletes and commands
-    FullAuto   // Auto-allow all local tools inside workspace
+    ReadOnly,  // Plan mode: read/search only; block all mutations and shell commands
+    Suggest,   // Auto-allow read-only tools; ask before writes, edits, moves, deletes, commands
+    AutoEdit,  // Auto-allow reads + file writes/edits/moves; ask before deletes and commands
+    FullAuto   // Auto-allow all local tools within the active filesystem access scope
+};
+
+enum class FilesystemScope {
+    ProjectOnly,     // Restricted strictly to the open project folder
+    AllowedFolders,  // Open project folder + user-approved additional folders
+    WholeDrive,      // Entire drive containing the open project folder (e.g. C:\)
+    FullPc           // All drives and folders on this computer
 };
 
 struct AppConfig {
@@ -40,7 +49,9 @@ struct AppConfig {
     std::string timezone = "UTC";
     std::string last_project_dir;
     ApprovalMode approval_mode = ApprovalMode::Suggest;
-    int max_tool_rounds = 20;
+    FilesystemScope filesystem_scope = FilesystemScope::ProjectOnly;
+    std::vector<std::string> allowed_folders;
+    int max_tool_rounds = 25;
     int command_timeout_sec = 60;
     bool allow_outside_workspace = false;
 
@@ -51,8 +62,14 @@ struct AppConfig {
 
 std::string approval_mode_to_string(ApprovalMode m);
 std::optional<ApprovalMode> approval_mode_from_string(std::string_view s);
+std::string filesystem_scope_to_string(FilesystemScope s);
+std::optional<FilesystemScope> filesystem_scope_from_string(std::string_view s);
 std::string auth_mode_to_string(AuthMode m);
 AuthMode auth_mode_from_string(std::string_view s);
+
+bool is_unsuitable_default_workdir(const std::filesystem::path& p);
+std::filesystem::path resolve_default_workdir(const std::string& explicit_workdir,
+                                              const std::string& saved_last_dir);
 
 std::filesystem::path default_config_path();
 AppConfig load_config(const std::filesystem::path& path = default_config_path());

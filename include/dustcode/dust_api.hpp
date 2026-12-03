@@ -166,6 +166,7 @@ struct DustStreamEvent {
     std::string action_id;
     std::string action_name;
     std::string action_server_name;
+    std::string action_server_id;
     std::string action_stake;
     std::string action_display_label;
     std::string action_inputs_json;
@@ -189,6 +190,7 @@ struct McpRegistration {
 struct DustApiResult {
     bool ok = false;
     int status_code = 0;
+    bool ended_with_done = false;
     std::string error;
     Json data;
 };
@@ -313,7 +315,8 @@ public:
     DustApiResult mcp_stream_requests(const std::string& server_id,
                                       std::string& last_event_id,
                                       const std::function<bool(const std::string& event_id, const Json& payload)>& on_request,
-                                      std::atomic<bool>* cancel_flag = nullptr) const;
+                                      std::atomic<bool>* cancel_flag = nullptr,
+                                      const std::function<void(int status_code)>& on_connected = nullptr) const;
 
 private:
     HttpRequest make_request(const std::string& method, const std::string& path,
