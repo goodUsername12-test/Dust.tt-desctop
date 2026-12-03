@@ -158,6 +158,33 @@ AppContainerCache& ac_cache() {
     return instance;
 }
 
+bool command_needs_msys_null_compat(const std::string& command) {
+    std::string lower = to_lower_ascii(command);
+    size_t i = 0;
+    while (i < lower.size() && (lower[i] == ' ' || lower[i] == '	')) ++i;
+    std::string trimmed = lower.substr(i);
+    if (trimmed == "git" || trimmed.rfind("git ", 0) == 0 || trimmed.rfind("git.exe ", 0) == 0) return true;
+    if (trimmed == "gh" || trimmed.rfind("gh ", 0) == 0 || trimmed.rfind("gh.exe ", 0) == 0) return true;
+    if (trimmed.find("&& git ") != std::string::npos || trimmed.find("&& gh ") != std::string::npos) return true;
+    return false;
+}
+
+bool create_dustcode_sandbox_sid(SandboxPolicy policy, PSID* out_sid) {
+    *out_sid = nullptr;
+    DWORD sub_id = (policy == SandboxPolicy::ReadOnly) ? 1001u : 1002u;
+    SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
+    return AllocateAndInitializeSid(
+               &nt_auth,
+               5,
+               SECURITY_NT_NON_UNIQUE,
+               0x44555354u,
+               0x434F4445u,
+               0x00000001u,
+               sub_id,
+               0, 0, 0,
+               out_sid) != FALSE;
+}
+
 const wchar_t* appcontainer_profile_name(SandboxPolicy policy) {
     switch (policy) {
         case SandboxPolicy::ReadOnly: return L"DustCode.Sandbox.ReadOnly.v1";
@@ -367,7 +394,7 @@ struct SpawnedWinProcess {
     std::string error;
 };
 
-SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec) {
+SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool prefer_restricted_token = false) {
     SpawnedWinProcess out;
 
     SECURITY_ATTRIBUTES sa{};
@@ -396,8 +423,10 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec) {
         if (nul_in) { CloseHandle(nul_in); nul_in = nullptr; }
     };
 
+    const bool skip_appcontainer = prefer_restricted_token || command_needs_msys_null_compat(spec.command);
+
     // Attempt 1: Real Windows AppContainer OS Sandbox (for ReadOnly, WorkspaceWrite, WorkspaceNetwork)
-    if (sandboxed) {
+    if (sandboxed && !skip_appcontainer) {
         PSID ac_sid = nullptr;
         std::string ac_diag;
         if (acquire_appcontainer_sid(spec.policy, &ac_sid, ac_diag) && ac_sid != nullptr) {
@@ -519,25 +548,66 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec) {
         } else {
             out.diagnostics = ac_diag + "; falling back to Restricted Token";
         }
+    }
 
-        // Attempt 2: Restricted Token + Low Integrity Level + UI-Restricted Job Object
+    if (sandboxed) {
+        // Attempt 2: Codex-grade WRITE_RESTRICTED Restricted Token + Custom Workspace SID + UI-Restricted Job Object
+        // Enforces workspace-only writes at the Windows kernel level while keeping /dev/null (NUL) working for git.exe / MSYS2!
         HANDLE cur_tok = nullptr;
         if (OpenProcessToken(GetCurrentProcess(),
                              TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
                              &cur_tok)) {
-            HANDLE restricted_tok = nullptr;
-            if (CreateRestrictedToken(cur_tok, DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr, 0, nullptr, &restricted_tok)) {
-                PSID low_il_sid = nullptr;
-                if (ConvertStringSidToSidW(L"S-1-16-4096", &low_il_sid) && low_il_sid) {
-                    TOKEN_MANDATORY_LABEL tml{};
-                    tml.Label.Attributes = SE_GROUP_INTEGRITY;
-                    tml.Label.Sid = low_il_sid;
-                    SetTokenInformation(restricted_tok, TokenIntegrityLevel, &tml,
-                                        static_cast<DWORD>(sizeof(tml) + GetLengthSid(low_il_sid)));
-                    LocalFree(low_il_sid);
-                }
+            PSID custom_sid = nullptr;
+            bool has_custom_sid = create_dustcode_sandbox_sid(spec.policy, &custom_sid) && custom_sid != nullptr;
+            std::filesystem::path sb_tmp = ensure_sandbox_temp_dir(spec.policy);
+            const bool is_ro = (spec.policy == SandboxPolicy::ReadOnly);
 
-                std::filesystem::path sb_tmp = ensure_sandbox_temp_dir(spec.policy);
+            bool rt_acl_ok = false;
+            if (has_custom_sid) {
+                std::wstring prefix = is_ro ? L"DustCode.RT.RO" : L"DustCode.RT.RW";
+                std::string acl_err;
+                rt_acl_ok = grant_folder_acl_to_sid(sb_tmp, custom_sid, false, prefix, acl_err);
+                if (rt_acl_ok && !spec.workspace_root.empty() && !is_ro) {
+                    rt_acl_ok = grant_folder_acl_to_sid(spec.workspace_root, custom_sid, false, prefix, acl_err);
+                }
+                if (rt_acl_ok && !is_ro) {
+                    for (const auto& extra : spec.allowed_folders) {
+                        std::string extra_err;
+                        grant_folder_acl_to_sid(extra, custom_sid, false, prefix, extra_err);
+                    }
+                }
+            }
+
+            std::vector<BYTE> restricted_wellknown(SECURITY_MAX_SID_SIZE);
+            DWORD rw_sz = SECURITY_MAX_SID_SIZE;
+            bool has_wk = CreateWellKnownSid(WinRestrictedCodeSid, nullptr, restricted_wellknown.data(), &rw_sz) != FALSE;
+
+            SID_AND_ATTRIBUTES restrict_list[2]{};
+            DWORD restrict_count = 0;
+            if (has_custom_sid && rt_acl_ok) {
+                restrict_list[restrict_count].Sid = custom_sid;
+                restrict_list[restrict_count].Attributes = 0;
+                ++restrict_count;
+                if (has_wk) {
+                    restrict_list[restrict_count].Sid = restricted_wellknown.data();
+                    restrict_list[restrict_count].Attributes = 0;
+                    ++restrict_count;
+                }
+            }
+
+            DWORD rt_flags = DISABLE_MAX_PRIVILEGE | (restrict_count > 0 ? WRITE_RESTRICTED : 0);
+            HANDLE restricted_tok = nullptr;
+            BOOL tok_ok = CreateRestrictedToken(
+                cur_tok,
+                rt_flags,
+                0, nullptr,
+                0, nullptr,
+                restrict_count,
+                restrict_count > 0 ? restrict_list : nullptr,
+                &restricted_tok);
+            if (custom_sid) FreeSid(custom_sid);
+
+            if (tok_ok && restricted_tok) {
                 std::vector<wchar_t> env_block = build_sanitized_win_env(spec.policy, sb_tmp, spec.preserve_github_env);
                 STARTUPINFOW si{};
                 si.cb = sizeof(si);
@@ -573,7 +643,7 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec) {
                     out.job = job;
                     out.read_pipe = read_pipe;
                     out.pid = pi.dwProcessId;
-                    out.backend = "windows-restricted-token";
+                    out.backend = (restrict_count > 0) ? "windows-restricted-write" : "windows-restricted-token";
                     out.ok = true;
                     return out;
                 }
@@ -818,6 +888,54 @@ SandboxExecResult run_sandboxed_command(const SandboxCommandSpec& spec,
 
     res.output = std::move(output);
     res.ok = !res.cancelled && !res.timed_out;
+    if (res.backend == "windows-appcontainer" && res.exit_code != 0 &&
+        res.output.find("could not open '/dev/null'") != std::string::npos) {
+        // Automatic retry inside WRITE_RESTRICTED kernel sandbox for MSYS2 tools that require \Device\Null
+        SpawnedWinProcess sp2 = spawn_windows_sandboxed(spec, true);
+        if (sp2.ok) {
+            SandboxExecResult retry;
+            retry.backend = sp2.backend;
+            retry.diagnostics = "Auto-switched from AppContainer to WRITE_RESTRICTED for MSYS2 /dev/null compatibility";
+            std::string out2;
+            std::thread r2([&]() {
+                char b2[4096];
+                DWORD n2 = 0;
+                while (ReadFile(sp2.read_pipe, b2, sizeof(b2), &n2, nullptr) && n2 > 0) {
+                    if (out2.size() < max_output_bytes) {
+                        size_t take = std::min<size_t>(n2, max_output_bytes - out2.size());
+                        out2.append(b2, take);
+                    }
+                }
+            });
+            auto dl2 = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
+            while (true) {
+                DWORD wr2 = WaitForSingleObject(sp2.process, 100);
+                if (wr2 == WAIT_OBJECT_0) break;
+                if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                    retry.cancelled = true;
+                    if (sp2.job) TerminateJobObject(sp2.job, 130);
+                    else TerminateProcess(sp2.process, 130);
+                    break;
+                }
+                if (std::chrono::steady_clock::now() >= dl2) {
+                    retry.timed_out = true;
+                    if (sp2.job) TerminateJobObject(sp2.job, 124);
+                    else TerminateProcess(sp2.process, 124);
+                    break;
+                }
+            }
+            DWORD c2 = 0;
+            GetExitCodeProcess(sp2.process, &c2);
+            retry.exit_code = static_cast<int>(c2);
+            CloseHandle(sp2.process);
+            if (sp2.job) CloseHandle(sp2.job);
+            r2.join();
+            CloseHandle(sp2.read_pipe);
+            retry.output = std::move(out2);
+            retry.ok = !retry.cancelled && !retry.timed_out;
+            return retry;
+        }
+    }
     return res;
 #else
     SpawnedPosixProcess sp = spawn_posix_sandboxed(spec);
