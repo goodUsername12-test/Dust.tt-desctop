@@ -649,7 +649,7 @@ void test_local_tools_and_config() {
     // run_command timeout enforcement (must kill child cleanly!)
     Json cmd_slow = Json::object();
 #ifdef _WIN32
-    cmd_slow.set("command", "ping -n 10 127.0.0.1 >nul");
+    cmd_slow.set("command", "for /L %i in (1,1,99999999) do @rem");
 #else
     cmd_slow.set("command", "sleep 10");
 #endif
@@ -1385,6 +1385,9 @@ void test_v24_os_sandbox_codex_tools_instructions_and_github() {
         CHECK(ir.ok);
 
         ToolExecutionResult gs = exec.execute("git_status", Json::object());
+        if (!gs.ok) std::cerr << "[DEBUG git_init] " << ir.output << "
+[DEBUG git_status] " << gs.output << "
+";
         CHECK(gs.ok && gs.output.find("created.txt") != std::string::npos);
 
         Json gc = Json::object();
@@ -1408,7 +1411,7 @@ void test_v24_os_sandbox_codex_tools_instructions_and_github() {
     {
         Json start_a = Json::object();
 #ifdef _WIN32
-        start_a.set("command", "echo bg_hello_line && ping -n 10 127.0.0.1 > NUL");
+        start_a.set("command", "echo bg_hello_line && for /L %i in (1,1,99999999) do @rem");
 #else
         start_a.set("command", "echo bg_hello_line && sleep 10");
 #endif
@@ -1525,6 +1528,15 @@ void test_v24_os_sandbox_codex_tools_instructions_and_github() {
             SandboxExecResult ro_res = run_sandboxed_command(ro_spec);
             CHECK(ro_res.exit_code != 0);
             CHECK(!std::filesystem::exists(ro_file));
+
+            // 9d. WorkspaceWrite AppContainer (no WinCapabilityInternetClientSid) blocks ping/network!
+            SandboxCommandSpec net_spec;
+            net_spec.command = "ping -n 1 127.0.0.1";
+            net_spec.cwd = ws_dir;
+            net_spec.policy = SandboxPolicy::WorkspaceWrite;
+            net_spec.workspace_root = ws_dir;
+            SandboxExecResult net_res = run_sandboxed_command(net_spec);
+            CHECK(net_res.exit_code != 0);
         }
 #endif
     }

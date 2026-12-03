@@ -311,7 +311,12 @@ std::vector<wchar_t> build_sanitized_win_env(SandboxPolicy policy,
             for (char& ch : key_upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
             if (policy != SandboxPolicy::FullAccess) {
                 if (is_sensitive_env_key(key_utf8, preserve_github)) continue;
-                if (key_upper == "TEMP" || key_upper == "TMP" || key_upper == "DUSTCODE_SANDBOX") continue;
+                if (key_upper == "TEMP" || key_upper == "TMP" || key_upper == "DUSTCODE_SANDBOX" ||
+                    key_upper == "HOME" || key_upper == "USERPROFILE" ||
+                    key_upper == "APPDATA" || key_upper == "LOCALAPPDATA" ||
+                    key_upper == "GIT_CONFIG_GLOBAL" || key_upper == "GIT_CONFIG_NOSYSTEM" ||
+                    key_upper == "GIT_CONFIG_COUNT" || key_upper == "GIT_CONFIG_KEY_0" ||
+                    key_upper == "GIT_CONFIG_VALUE_0") continue;
             }
             entries.push_back(std::move(entry));
         }
@@ -320,8 +325,23 @@ std::vector<wchar_t> build_sanitized_win_env(SandboxPolicy policy,
 
     if (policy != SandboxPolicy::FullAccess) {
         if (!sandbox_tmp.empty()) {
+            std::error_code ec;
+            std::filesystem::path sb_home = sandbox_tmp / "home";
+            std::filesystem::path sb_roam = sb_home / "AppData" / "Roaming";
+            std::filesystem::path sb_local = sb_home / "AppData" / "Local";
+            std::filesystem::create_directories(sb_roam, ec);
+            std::filesystem::create_directories(sb_local, ec);
             entries.push_back(L"TEMP=" + sandbox_tmp.wstring());
             entries.push_back(L"TMP=" + sandbox_tmp.wstring());
+            entries.push_back(L"HOME=" + sb_home.wstring());
+            entries.push_back(L"USERPROFILE=" + sb_home.wstring());
+            entries.push_back(L"APPDATA=" + sb_roam.wstring());
+            entries.push_back(L"LOCALAPPDATA=" + sb_local.wstring());
+            entries.push_back(L"GIT_CONFIG_GLOBAL=" + (sb_home / ".gitconfig").wstring());
+            entries.push_back(L"GIT_CONFIG_NOSYSTEM=1");
+            entries.push_back(L"GIT_CONFIG_COUNT=1");
+            entries.push_back(L"GIT_CONFIG_KEY_0=safe.directory");
+            entries.push_back(L"GIT_CONFIG_VALUE_0=*");
         }
         entries.push_back(L"DUSTCODE_SANDBOX=" + utf8_to_wide(sandbox_policy_to_string(policy)));
     }

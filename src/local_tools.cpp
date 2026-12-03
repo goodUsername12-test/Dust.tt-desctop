@@ -2054,7 +2054,7 @@ ToolExecutionResult LocalToolExecutor::tool_git_status(const Json& args, std::at
         res.output = err;
         return res;
     }
-    SandboxCommandSpec spec = make_sandbox_spec("git status --porcelain=v1 -b", cwd, "cmd", 30, false);
+    SandboxCommandSpec spec = make_sandbox_spec("git -c safe.directory=* status --porcelain=v1 -b", cwd, "cmd", 30, false);
     if (spec.policy == SandboxPolicy::ReadOnly) {
         // git status is read-only and works in ReadOnly sandbox
     }
@@ -2078,7 +2078,7 @@ ToolExecutionResult LocalToolExecutor::tool_git_diff(const Json& args, std::atom
         res.output = err;
         return res;
     }
-    std::string cmd = "git diff";
+    std::string cmd = "git -c safe.directory=* diff";
     if (staged) cmd += " --cached";
     if (stat_only) cmd += " --stat";
     if (!file_filter.empty()) {
@@ -2104,7 +2104,7 @@ ToolExecutionResult LocalToolExecutor::tool_git_log(const Json& args, std::atomi
         res.output = err;
         return res;
     }
-    std::string cmd = "git log -n " + std::to_string(count) + " --oneline --decorate";
+    std::string cmd = "git -c safe.directory=* log -n " + std::to_string(count) + " --oneline --decorate";
     if (!file_filter.empty()) {
         cmd += " -- " + quote_shell_arg(file_filter);
     }
@@ -2166,13 +2166,13 @@ ToolExecutionResult LocalToolExecutor::tool_git_commit(const Json& args, std::at
     }
 
     if (stage_all) {
-        SandboxExecResult add_r = run_sandboxed_command(make_sandbox_spec("git add -A", cwd, "cmd", 30), cancel_flag);
+        SandboxExecResult add_r = run_sandboxed_command(make_sandbox_spec("git -c safe.directory=* add -A", cwd, "cmd", 30), cancel_flag);
         if (!add_r.ok || add_r.exit_code != 0) {
             res.output = "git add -A failed (exit " + std::to_string(add_r.exit_code) + "):\n" + add_r.output;
             return res;
         }
     } else if (!files.empty()) {
-        std::string add_cmd = "git add --";
+        std::string add_cmd = "git -c safe.directory=* add --";
         for (const auto& f : files) add_cmd += " " + quote_shell_arg(f);
         SandboxExecResult add_r = run_sandboxed_command(make_sandbox_spec(add_cmd, cwd, "cmd", 30), cancel_flag);
         if (!add_r.ok || add_r.exit_code != 0) {
@@ -2187,7 +2187,7 @@ ToolExecutionResult LocalToolExecutor::tool_git_commit(const Json& args, std::at
         res.output = "Failed writing temporary commit message file: " + err;
         return res;
     }
-    std::string commit_cmd = "git commit -F " + quote_shell_arg(msg_file.filename().string());
+    std::string commit_cmd = "git -c safe.directory=* commit -F " + quote_shell_arg(msg_file.filename().string());
     SandboxExecResult cr = run_sandboxed_command(make_sandbox_spec(commit_cmd, cwd, "cmd", 60), cancel_flag);
     std::error_code rm_ec;
     std::filesystem::remove(msg_file, rm_ec);
