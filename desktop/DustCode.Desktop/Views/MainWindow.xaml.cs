@@ -321,8 +321,7 @@ public partial class MainWindow : Window
     private async void BtnRefreshDiagnostics_Click(object sender, RoutedEventArgs e)
     {
         string summary = await _vm.RefreshMcpDiagnosticsAsync();
-        _vm.AppendLog("=== MCP Diagnostics ===
-" + summary);
+        _vm.AppendLog("=== MCP Diagnostics ===\n" + summary);
         _vm.StatusBarText = "MCP diagnostics refreshed.";
     }
 

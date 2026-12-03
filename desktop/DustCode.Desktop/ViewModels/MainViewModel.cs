@@ -1122,7 +1122,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         else if (state == "error")
         {
-            McpStatusText = "MCP Error — Hybrid Local Bridge Active";
+            McpStatusText = "MCP Error - Hybrid Local Bridge Active";
         }
         else
         {
@@ -1130,10 +1130,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         McpDiagnosticsSummary = $"State: {state} | SSE: {(sseOk ? "OK" : "pending")} | init: {initCnt} | tools/list: {listCnt} | calls: {callCnt}" +
-            (string.IsNullOrEmpty(sid) ? "" : $"
-Server: {sid}") +
-            (string.IsNullOrEmpty(lastErr) ? "" : $"
-Error: {lastErr}");
+            (string.IsNullOrEmpty(sid) ? "" : $"\nServer: {sid}") +
+            (string.IsNullOrEmpty(lastErr) ? "" : $"\nError: {lastErr}");
     }
 
     public async Task RefreshProjectTreeAsync()
