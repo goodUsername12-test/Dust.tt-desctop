@@ -31,6 +31,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _regionLabel = "US (dust.tt)";
     private string _apiBaseUrl = "https://dust.tt";
     private string _mcpStatusText = "Local Bridge: Idle";
+    private string _mcpState = "disconnected";
+    private string _mcpDiagnosticsSummary = "No MCP traffic yet.";
+    private string _accessScopeLabel = "Project Folder";
+    private AccessScopeOption? _selectedAccessScope;
     private string _statusBarText = "Ready";
     private string _activeConversationId = "";
     private string _activeConversationTitle = "New conversation";
