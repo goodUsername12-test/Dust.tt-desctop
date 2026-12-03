@@ -35,6 +35,20 @@ char* alloc_utf8(const std::string& s) {
     return buf;
 }
 
+std::string strip_ansi(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\033' && i + 1 < s.size() && s[i + 1] == '[') {
+            i += 2;
+            while (i < s.size() && !((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z'))) ++i;
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
 std::string mask_token(const std::string& s) {
     if (s.empty()) return "";
     if (s.size() <= 8) return "********";
@@ -148,7 +162,7 @@ struct DcHandle {
         ev.set("requestId", req_id);
         ev.set("toolName", req.tool_name);
         ev.set("summary", req.summary);
-        ev.set("preview", req.preview_diff_or_cmd);
+        ev.set("preview", strip_ansi(req.preview_diff_or_cmd));
         ev.set("isMutating", req.is_mutating);
         emit_event(ev);
 
@@ -289,6 +303,11 @@ struct DcHandle {
                     ev.set("denied", res->denied);
                     ev.set("output", res->output);
                     ev.set("diff", res->diff_preview);
+                    if (!res->edited_path.empty()) {
+                        ev.set("editedPath", res->edited_path);
+                        ev.set("previousContent", res->previous_content);
+                        ev.set("hadPreviousFile", res->had_previous_file);
+                    }
                 }
                 emit_event(ev);
             });
@@ -782,6 +801,130 @@ struct DcHandle {
             return out;
         }
 
+        if (cmd == "get_pod_details") {
+            std::string pid = req.get("podId").as_string_or("");
+            if (pid.empty()) {
+                err.set("error", "Missing podId");
+                return err;
+            }
+            PodMetadata meta;
+            api.get_space_metadata(pid, meta);
+
+            std::vector<ConversationSummary> convs;
+            DustApiResult cr = api.list_space_conversations(pid, convs, 50);
+
+            std::vector<PodFileEntry> files;
+            DustApiResult fr = api.list_space_project_files(pid, files);
+
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("podId", pid);
+            out.set("description", meta.description);
+            out.set("archived", meta.archived);
+            out.set("conversationsOk", cr.ok);
+            out.set("filesOk", fr.ok);
+
+            Json carr = Json::array();
+            for (const auto& c : convs) {
+                Json item = Json::object();
+                item.set("sId", c.sid);
+                item.set("title", c.title);
+                item.set("visibility", c.visibility);
+                item.set("spaceId", pid);
+                item.set("created", c.created);
+                item.set("updated", c.updated);
+                carr.push_back(std::move(item));
+            }
+            out.set("conversations", std::move(carr));
+
+            Json farr = Json::array();
+            for (const auto& f : files) {
+                Json item = Json::object();
+                item.set("fileName", f.file_name);
+                item.set("path", f.path);
+                item.set("sizeBytes", f.size_bytes);
+                item.set("contentType", f.content_type);
+                item.set("fileId", f.file_id);
+                item.set("isDirectory", f.is_directory);
+                farr.push_back(std::move(item));
+            }
+            out.set("files", std::move(farr));
+            return out;
+        }
+
+        if (cmd == "upload_pod_file") {
+            std::string pid = req.get("podId").as_string_or("");
+            std::string local_p = req.get("localPath").as_string_or("");
+            std::string pod_p = req.get("podPath").as_string_or("");
+            if (pid.empty() || local_p.empty()) {
+                err.set("error", "Missing podId or localPath");
+                return err;
+            }
+            std::string fid;
+            DustApiResult r = api.upload_pod_file(pid, std::filesystem::path(local_p), pod_p, &fid);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            out.set("fileId", fid);
+            return out;
+        }
+
+        if (cmd == "download_dust_file") {
+            std::string fid = req.get("fileId").as_string_or("");
+            if (fid.empty()) {
+                err.set("error", "Missing fileId");
+                return err;
+            }
+            std::string content;
+            DustApiResult r = api.download_file(fid, content);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            if (content.size() > 512u * 1024u) {
+                content.resize(512u * 1024u);
+                content += "\n... [truncated preview]";
+            }
+            out.set("content", std::move(content));
+            return out;
+        }
+
+        if (cmd == "local_revert_file") {
+            std::string raw_path = req.get("path").as_string_or("");
+            std::string prev = req.get("previousContent").as_string_or("");
+            bool had_prev = req.get("hadPreviousFile").as_bool(true);
+            std::filesystem::path resolved;
+            std::string perr;
+            if (!tools.resolve_safe_path(raw_path, resolved, perr)) {
+                err.set("error", perr);
+                return err;
+            }
+            std::error_code ec;
+            if (!had_prev) {
+                std::filesystem::remove(resolved, ec);
+                Json out = Json::object();
+                out.set("ok", !ec);
+                if (ec) out.set("error", ec.message());
+                out.set("reverted", "deleted_created_file");
+                return out;
+            }
+            std::ofstream ofs(resolved, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                err.set("error", "Cannot write file for revert: " + raw_path);
+                return err;
+            }
+            ofs.write(prev.data(), static_cast<std::streamsize>(prev.size()));
+            Json out = Json::object();
+            out.set("ok", static_cast<bool>(ofs));
+            out.set("reverted", "restored_previous_content");
+            return out;
+        }
+
         if (cmd == "list_pod_files") {
             std::string pid = req.get("podId").as_string_or("");
             if (pid.empty()) {
@@ -954,6 +1097,11 @@ struct DcHandle {
                         ev.set("denied", res.denied);
                         ev.set("output", res.output);
                         ev.set("diff", res.diff_preview);
+                        if (!res.edited_path.empty()) {
+                            ev.set("editedPath", res.edited_path);
+                            ev.set("previousContent", res.previous_content);
+                            ev.set("hadPreviousFile", res.had_previous_file);
+                        }
                         emit_event(ev);
                     };
                     cb.on_approve_server_action_ex = [this](const ServerActionApprovalInfo& info) -> std::string {
@@ -1198,7 +1346,7 @@ struct DcHandle {
 extern "C" {
 
 DUSTCODE_API const char* dc_version(void) {
-    return "2.0.0";
+    return "2.1.0";
 }
 
 DUSTCODE_API DcHandle* dc_create(const char* config_path_utf8, const char* workdir_utf8) {

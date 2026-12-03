@@ -233,6 +233,80 @@ public partial class MainWindow : Window
         TxtPrompt.Focus();
     }
 
+
+    private async void BtnNewPodChat_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.StartNewPodChatAsync(_vm.SelectedPod);
+    }
+
+    private async void BtnUploadPodFile_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.SelectedPod == null)
+        {
+            _vm.StatusBarText = "Select a Pod first.";
+            return;
+        }
+        var dlg = new OpenFileDialog
+        {
+            Title = $"Upload File to Pod '{_vm.SelectedPod.Name}'",
+            InitialDirectory = _vm.ProjectRoot,
+        };
+        if (dlg.ShowDialog(this) == true)
+        {
+            await _vm.UploadFileToPodAsync(_vm.SelectedPod, dlg.FileName);
+        }
+    }
+
+    private async void LstPodConversations_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (e.AddedItems.Count > 0 && e.AddedItems[0] is ConversationItem conv && conv.SId != _vm.ActiveConversationId)
+        {
+            await _vm.LoadConversationAsync(conv);
+        }
+    }
+
+    private async void LstPodFiles_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is ListBox lb && lb.SelectedItem is PodFileItem pf && !pf.IsDirectory)
+        {
+            await _vm.OpenPodFileAsync(pf);
+            WorkbenchTabs.SelectedIndex = 0;
+        }
+    }
+
+    private async void BtnRevertDiff_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.SelectedDiff == null || !_vm.SelectedDiff.CanRevert)
+        {
+            _vm.StatusBarText = "Select a revertible AI edit diff first.";
+            return;
+        }
+        if (MessageBox.Show($"Revert '{_vm.SelectedDiff.EditedPath}' to its state before this edit?",
+                "Revert File", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+        {
+            await _vm.RevertDiffAsync(_vm.SelectedDiff);
+        }
+    }
+
+    private void BtnCopyDiff_Click(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrEmpty(_vm.SelectedDiff?.DiffText))
+        {
+            Clipboard.SetText(_vm.SelectedDiff.DiffText);
+            _vm.StatusBarText = "Diff copied to clipboard.";
+        }
+    }
+
+    private async void BtnGitStatus_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RunQuickTerminalCommandAsync("git status -sb");
+    }
+
+    private async void BtnGitDiff_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RunQuickTerminalCommandAsync("git diff --stat");
+    }
+
     private void BtnClearTerm_Click(object sender, RoutedEventArgs e)
     {
         _vm.TerminalOutput = "";

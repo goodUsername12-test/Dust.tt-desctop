@@ -59,6 +59,17 @@ void McpBridge::stop() {
     if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
     if (sse_thread_.joinable()) sse_thread_.join();
 
+    {
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lk(workers_mutex_);
+            to_join.swap(tool_workers_);
+        }
+        for (auto& t : to_join) {
+            if (t.joinable()) t.join();
+        }
+    }
+
     std::string sid = server_id();
     if (!sid.empty()) {
         api_.mcp_deregister(sid);
@@ -89,7 +100,7 @@ std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
         result.set("capabilities", std::move(caps));
         Json server_info = Json::object();
         server_info.set("name", "dustcode-desktop");
-        server_info.set("version", "2.0.0");
+        server_info.set("version", "2.1.0");
         result.set("serverInfo", std::move(server_info));
         resp.set("result", std::move(result));
         return resp;
@@ -102,7 +113,7 @@ std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
 
     if (method == "tools/list") {
         Json result = Json::object();
-        result.set("tools", LocalToolExecutor::mcp_tool_definitions());
+        result.set("tools", LocalToolExecutor::mcp_tool_definitions_for_workspace(tools_.workspace_root().string()));
         resp.set("result", std::move(result));
         return resp;
     }
@@ -141,6 +152,40 @@ std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
     err.set("message", "Method not found: " + method);
     resp.set("error", std::move(err));
     return resp;
+}
+
+void McpBridge::dispatch_rpc_async(const std::string& sid, const Json& rpc) {
+    std::string method = rpc.get("method").as_string_or("");
+    if (method != "tools/call") {
+        auto response = handle_jsonrpc(rpc);
+        if (response.has_value()) {
+            DustApiResult post = api_.mcp_submit_result(sid, *response);
+            if (!post.ok) {
+                log("[MCP] failed to submit result: " + post.error);
+            }
+        }
+        return;
+    }
+
+    // Run tools/call asynchronously so parallel file reads, edits awaiting UI approval,
+    // or long builds never stall the MCP SSE reader loop.
+    std::lock_guard<std::mutex> lk(workers_mutex_);
+    if (stop_flag_.load(std::memory_order_relaxed)) return;
+    if (tool_workers_.size() >= 16) {
+        for (auto& t : tool_workers_) {
+            if (t.joinable()) t.join();
+        }
+        tool_workers_.clear();
+    }
+    tool_workers_.emplace_back([this, sid, rpc]() {
+        auto response = handle_jsonrpc(rpc);
+        if (response.has_value() && !stop_flag_.load(std::memory_order_relaxed)) {
+            DustApiResult post = api_.mcp_submit_result(sid, *response);
+            if (!post.ok) {
+                log("[MCP] failed to submit tool result: " + post.error);
+            }
+        }
+    });
 }
 
 void McpBridge::heartbeat_loop(int interval_sec) {
@@ -197,20 +242,14 @@ void McpBridge::sse_loop() {
                 const Json& rpc = (payload.is_object() && payload.contains("request") && payload.get("request").is_object())
                                       ? payload.get("request")
                                       : payload;
-                auto response = handle_jsonrpc(rpc);
-                if (response.has_value()) {
-                    DustApiResult post = api_.mcp_submit_result(sid, *response);
-                    if (!post.ok) {
-                        log("[MCP] failed to submit result: " + post.error);
-                    }
-                }
-                return !stop_flag_.load(std::memory_order_relaxed);
+                dispatch_rpc_async(sid, rpc);
+                return !stop_flag_.load(std::memory_order_relaxed) && (server_id() == sid);
             },
             &stop_flag_);
 
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            if (!cursor.empty()) last_event_id_ = cursor;
+            if (!cursor.empty() && server_id_ == sid) last_event_id_ = cursor;
         }
 
         if (stop_flag_.load(std::memory_order_relaxed)) break;

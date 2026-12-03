@@ -194,6 +194,13 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                 conversation_id_ = ref.conversation_id;
             }
         } else {
+            if (round == 0 && !attachments.empty()) {
+                for (const auto& att : attachments) {
+                    if (!att.sid.empty()) {
+                        api_.post_content_fragment(conversation_id_, att);
+                    }
+                }
+            }
             send_res = api_.post_message(conversation_id_, outgoing, agent_sid_, mcp_ids, ref, model_selection_);
         }
 
@@ -204,152 +211,174 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
         }
 
         std::string active_agent_msg_id = ref.agent_message_id;
+        if (active_agent_msg_id.empty()) {
+            if (cb.on_status) cb.on_status("Waiting for agent message...");
+            std::string resolved_id;
+            DustApiResult res_id = api_.resolve_agent_message_id(
+                conversation_id_, ref.user_message_id, resolved_id, cancel_flag);
+            if (res_id.ok && !resolved_id.empty()) {
+                active_agent_msg_id = resolved_id;
+            }
+        }
+
         std::string streamed_text;
         bool terminal_reached = false;
         bool failed = false;
         std::string stream_err;
 
-        DustApiResult ev_res = api_.stream_conversation_events(
-            conversation_id_,
-            last_event_id_,
-            [&](const DustStreamEvent& ev) -> bool {
-                if (ev.type == "conversation_title" && !ev.conversation_title.empty()) {
-                    if (cb.on_conversation_title) cb.on_conversation_title(ev.conversation_title);
-                    return true;
+        auto event_handler = [&](const DustStreamEvent& ev) -> bool {
+            if (ev.type == "conversation_title" && !ev.conversation_title.empty()) {
+                if (cb.on_conversation_title) cb.on_conversation_title(ev.conversation_title);
+                return true;
+            }
+            if (ev.type == "agent_message_new") {
+                if (active_agent_msg_id.empty() && !ev.message_id.empty()) {
+                    active_agent_msg_id = ev.message_id;
                 }
-                if (ev.type == "agent_message_new") {
-                    if (active_agent_msg_id.empty() && !ev.message_id.empty()) {
-                        active_agent_msg_id = ev.message_id;
-                    }
-                    if (cb.on_status) cb.on_status("Agent started...");
-                    return true;
-                }
-                // Skip stale historical events from already-completed messages in a resumed conversation
-                if (!ev.message_id.empty() && completed_message_ids_.count(ev.message_id) > 0) {
-                    return true;
-                }
+                if (cb.on_status) cb.on_status("Agent started...");
+                return true;
+            }
+            if (!ev.message_id.empty() && completed_message_ids_.count(ev.message_id) > 0) {
+                return true;
+            }
 
-                if (ev.type == "generation_tokens") {
-                    if (ev.classification == "tokens") {
-                        streamed_text.append(ev.text);
-                        if (cb.on_token) cb.on_token(ev.text);
-                    } else if (ev.classification == "chain_of_thought") {
-                        if (cb.on_thought) cb.on_thought(ev.text);
-                    }
-                    return true;
-                }
-                if (ev.type == "tool_params" || ev.type == "tool_notification") {
-                    std::string label = !ev.action_display_label.empty()
-                                            ? ev.action_display_label
-                                            : (ev.action_name.empty() ? "workspace tool" : ev.action_name);
-                    if (cb.on_status) cb.on_status("Running Dust tool: " + label);
-                    if (cb.on_server_tool_event) {
-                        cb.on_server_tool_event(ev.type, ev.action_name, ev.action_server_name,
-                                                !ev.action_display_label.empty() ? ev.action_display_label : ev.action_inputs_json);
-                    }
-                    return true;
-                }
-                if (ev.type == "tool_approve_execution") {
-                    std::string mid = ev.message_id.empty() ? active_agent_msg_id : ev.message_id;
-                    std::string aid = ev.action_id;
-                    std::string aname = ev.action_name.empty() ? "Dust workspace action" : ev.action_name;
-                    std::string decision = "rejected";
-                    if (ev.action_stake == "never_ask" || tools_.approval_mode() == ApprovalMode::FullAuto) {
-                        decision = "approved";
-                    } else if (cb.on_approve_server_action_ex) {
-                        ServerActionApprovalInfo info;
-                        info.conversation_id = conversation_id_;
-                        info.message_id = mid;
-                        info.action_id = aid;
-                        info.tool_name = aname;
-                        info.server_name = ev.action_server_name;
-                        info.stake = ev.action_stake;
-                        info.inputs_json = ev.action_inputs_json;
-                        decision = cb.on_approve_server_action_ex(info);
-                    } else if (cb.on_approve_server_action) {
-                        decision = cb.on_approve_server_action(aname, aid) ? "approved" : "rejected";
-                    }
-                    if (!mid.empty() && !aid.empty()) {
-                        DustApiResult val = api_.validate_action_decision(conversation_id_, mid, aid, decision);
-                        if (cb.on_status) {
-                            cb.on_status((decision == "rejected" ? "Rejected Dust tool: " : "Approved Dust tool: ") + aname);
-                            if (!val.ok) cb.on_status("Warning: validate-action failed: " + val.error);
-                        }
-                    }
-                    return true;
-                }
-                if (ev.type == "tool_ask_user_question" && ev.question.has_value()) {
-                    std::string mid = ev.message_id.empty() ? active_agent_msg_id : ev.message_id;
-                    std::string aid = ev.action_id;
-                    if (cb.on_user_question && !mid.empty() && !aid.empty()) {
-                        UserQuestionAnswer ans = cb.on_user_question(mid, aid, *ev.question);
-                        if (ans.answered) {
-                            DustApiResult ar = api_.answer_user_question(conversation_id_, mid, aid,
-                                                                         ans.selected_options, ans.custom_response);
-                            if (cb.on_status && !ar.ok) {
-                                cb.on_status("Warning: answer-question failed: " + ar.error);
-                            }
-                        }
-                    }
-                    return true;
-                }
-                if (ev.type == "tool_personal_auth_required" && ev.personal_auth.has_value()) {
-                    std::string mid = ev.message_id.empty() ? active_agent_msg_id : ev.message_id;
-                    if (cb.on_personal_auth_required) {
-                        cb.on_personal_auth_required(*ev.personal_auth, mid);
-                    }
-                    if (cb.on_status) {
-                        cb.on_status("Personal authorization required for " + ev.personal_auth->mcp_server_display_name);
-                    }
-                    return true;
-                }
-                if (ev.type == "tool_error") {
-                    std::string msg = ev.error_message.empty() ? "Tool execution failed" : ev.error_message;
-                    if (cb.on_server_tool_event) {
-                        cb.on_server_tool_event("tool_error", ev.action_name, ev.action_server_name, msg);
-                    }
-                    if (cb.on_status) cb.on_status("Tool error: " + msg);
-                    return true;
-                }
-                if (ev.type == "agent_action_success") {
-                    std::string label = ev.action_name.empty() ? "tool" : ev.action_name;
-                    if (cb.on_status) cb.on_status("Completed Dust tool: " + label);
-                    if (cb.on_server_tool_event) {
-                        cb.on_server_tool_event("agent_action_success", label, ev.action_server_name, "completed");
-                    }
-                    return true;
-                }
-                if (ev.type == "agent_message_success" || ev.type == "agent_message_done" ||
-                    ev.type == "agent_message_gracefully_stopped") {
-                    if (ev.raw_data.get("message").is_object()) {
-                        std::string final_content = ev.raw_data.get("message").get("content").as_string_or("");
-                        if (!final_content.empty()) {
-                            if (streamed_text.empty() && cb.on_token) {
-                                cb.on_token(final_content);
-                            }
-                            streamed_text = final_content;
-                        }
-                    }
-                    if (!ev.message_id.empty()) completed_message_ids_.insert(ev.message_id);
-                    if (!active_agent_msg_id.empty()) completed_message_ids_.insert(active_agent_msg_id);
-                    terminal_reached = true;
-                    return false;
-                }
-                if (ev.type == "agent_generation_cancelled") {
-                    result.cancelled = true;
-                    terminal_reached = true;
-                    return false;
-                }
-                if (ev.type == "agent_error" || ev.type == "user_message_error") {
-                    failed = true;
-                    stream_err = ev.type + (ev.error_code.empty() ? "" : " [" + ev.error_code + "]") +
-                                 ": " + (ev.error_message.empty() ? "unknown error" : ev.error_message);
-                    terminal_reached = true;
-                    return false;
+            if (ev.type == "generation_tokens") {
+                if (ev.classification == "tokens") {
+                    streamed_text.append(ev.text);
+                    if (cb.on_token) cb.on_token(ev.text);
+                } else if (ev.classification == "chain_of_thought") {
+                    if (cb.on_thought) cb.on_thought(ev.text);
                 }
                 return true;
-            },
-            cancel_flag);
+            }
+            if (ev.type == "tool_params" || ev.type == "tool_notification") {
+                std::string label = !ev.action_display_label.empty()
+                                        ? ev.action_display_label
+                                        : (ev.action_name.empty() ? "workspace tool" : ev.action_name);
+                if (cb.on_status) cb.on_status("Running Dust tool: " + label);
+                if (cb.on_server_tool_event) {
+                    cb.on_server_tool_event(ev.type, ev.action_name, ev.action_server_name,
+                                            !ev.action_display_label.empty() ? ev.action_display_label : ev.action_inputs_json);
+                }
+                return true;
+            }
+            if (ev.type == "tool_approve_execution") {
+                std::string mid = ev.message_id.empty() ? active_agent_msg_id : ev.message_id;
+                std::string aid = ev.action_id;
+                std::string aname = ev.action_name.empty() ? "Dust workspace action" : ev.action_name;
+                std::string decision = "rejected";
+                if (ev.action_stake == "never_ask" || tools_.approval_mode() == ApprovalMode::FullAuto) {
+                    decision = "approved";
+                } else if (cb.on_approve_server_action_ex) {
+                    ServerActionApprovalInfo info;
+                    info.conversation_id = conversation_id_;
+                    info.message_id = mid;
+                    info.action_id = aid;
+                    info.tool_name = aname;
+                    info.server_name = ev.action_server_name;
+                    info.stake = ev.action_stake;
+                    info.inputs_json = ev.action_inputs_json;
+                    decision = cb.on_approve_server_action_ex(info);
+                } else if (cb.on_approve_server_action) {
+                    decision = cb.on_approve_server_action(aname, aid) ? "approved" : "rejected";
+                }
+                if (!mid.empty() && !aid.empty()) {
+                    DustApiResult val = api_.validate_action_decision(conversation_id_, mid, aid, decision);
+                    if (cb.on_status) {
+                        cb.on_status((decision == "rejected" ? "Rejected Dust tool: " : "Approved Dust tool: ") + aname);
+                        if (!val.ok) cb.on_status("Warning: validate-action failed: " + val.error);
+                    }
+                }
+                return true;
+            }
+            if (ev.type == "tool_ask_user_question" && ev.question.has_value()) {
+                std::string mid = ev.message_id.empty() ? active_agent_msg_id : ev.message_id;
+                std::string aid = ev.action_id;
+                if (cb.on_user_question && !mid.empty() && !aid.empty()) {
+                    UserQuestionAnswer ans = cb.on_user_question(mid, aid, *ev.question);
+                    if (ans.answered) {
+                        DustApiResult ar = api_.answer_user_question(conversation_id_, mid, aid,
+                                                                     ans.selected_options, ans.custom_response);
+                        if (cb.on_status && !ar.ok) {
+                            cb.on_status("Warning: answer-question failed: " + ar.error);
+                        }
+                    }
+                }
+                return true;
+            }
+            if (ev.type == "tool_personal_auth_required" && ev.personal_auth.has_value()) {
+                std::string mid = ev.message_id.empty() ? active_agent_msg_id : ev.message_id;
+                if (cb.on_personal_auth_required) {
+                    cb.on_personal_auth_required(*ev.personal_auth, mid);
+                }
+                if (cb.on_status) {
+                    cb.on_status("Personal authorization required for " + ev.personal_auth->mcp_server_display_name);
+                }
+                return true;
+            }
+            if (ev.type == "tool_error") {
+                std::string msg = ev.error_message.empty() ? "Tool execution failed" : ev.error_message;
+                if (cb.on_server_tool_event) {
+                    cb.on_server_tool_event("tool_error", ev.action_name, ev.action_server_name, msg);
+                }
+                if (cb.on_status) cb.on_status("Tool error: " + msg);
+                return true;
+            }
+            if (ev.type == "agent_action_success") {
+                std::string label = ev.action_name.empty() ? "tool" : ev.action_name;
+                if (cb.on_status) cb.on_status("Completed Dust tool: " + label);
+                if (cb.on_server_tool_event) {
+                    cb.on_server_tool_event("agent_action_success", label, ev.action_server_name, "completed");
+                }
+                return true;
+            }
+            if (ev.type == "agent_message_success" || ev.type == "agent_message_done" ||
+                ev.type == "agent_message_gracefully_stopped") {
+                if (ev.raw_data.get("message").is_object()) {
+                    std::string final_content = ev.raw_data.get("message").get("content").as_string_or("");
+                    if (!final_content.empty()) {
+                        if (streamed_text.empty() && cb.on_token) {
+                            cb.on_token(final_content);
+                        }
+                        streamed_text = final_content;
+                    }
+                }
+                if (!ev.message_id.empty()) completed_message_ids_.insert(ev.message_id);
+                if (!active_agent_msg_id.empty()) completed_message_ids_.insert(active_agent_msg_id);
+                terminal_reached = true;
+                return false;
+            }
+            if (ev.type == "agent_generation_cancelled") {
+                result.cancelled = true;
+                terminal_reached = true;
+                return false;
+            }
+            if (ev.type == "agent_error" || ev.type == "user_message_error") {
+                failed = true;
+                stream_err = ev.type + (ev.error_code.empty() ? "" : " [" + ev.error_code + "]") +
+                             ": " + (ev.error_message.empty() ? "unknown error" : ev.error_message);
+                terminal_reached = true;
+                return false;
+            }
+            return true;
+        };
+
+        // Primary Dust.tt streaming endpoint: message-level events (/messages/{agentMessageId}/events),
+        // which carries generation_tokens, chain_of_thought, tool_params, tool_approve_execution, and agent_message_success.
+        DustApiResult ev_res;
+        if (!active_agent_msg_id.empty()) {
+            std::string msg_cursor;
+            ev_res = api_.stream_agent_message_events(
+                conversation_id_, active_agent_msg_id, msg_cursor, event_handler, cancel_flag, 10);
+            if (!ev_res.ok && ev_res.status_code == 404 && !terminal_reached) {
+                // Fallback for mock or legacy servers that only serve conversation-level SSE
+                ev_res = api_.stream_conversation_events(
+                    conversation_id_, last_event_id_, event_handler, cancel_flag, 8);
+            }
+        } else {
+            ev_res = api_.stream_conversation_events(
+                conversation_id_, last_event_id_, event_handler, cancel_flag, 8);
+        }
 
         result.agent_message_id = active_agent_msg_id;
 
@@ -372,6 +401,21 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
             result.error = ev_res.error;
             result.conversation_id = conversation_id_;
             return result;
+        }
+
+        // Safety net: if the agent completed before SSE attached, read its final content from GET conversation
+        if (streamed_text.empty() && !active_agent_msg_id.empty()) {
+            std::string conv_title;
+            std::vector<ConversationMessageRecord> conv_msgs;
+            if (api_.get_conversation(conversation_id_, conv_title, conv_msgs).ok) {
+                for (const auto& cm : conv_msgs) {
+                    if (cm.sid == active_agent_msg_id && !cm.content.empty()) {
+                        streamed_text = cm.content;
+                        if (cb.on_token) cb.on_token(streamed_text);
+                        break;
+                    }
+                }
+            }
         }
 
         result.conversation_id = conversation_id_;

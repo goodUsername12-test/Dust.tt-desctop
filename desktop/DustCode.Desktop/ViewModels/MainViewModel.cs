@@ -52,6 +52,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private ModelOption? _selectedModel;
     private ReasoningEffortOption? _selectedReasoningEffort;
     private SpaceItem? _selectedSpace;
+    private SpaceItem? _selectedPod;
+    private string _podStatusText = "No Pods loaded yet.";
+    private string _selectedPodDescription = "";
     private ConversationItem? _selectedConversation;
     private DiffRecord? _selectedDiff;
     private ChatMessageItem? _activeAssistantMsg;
@@ -68,6 +71,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<ModelOption> Models { get; } = new();
     public ObservableCollection<ReasoningEffortOption> ReasoningEfforts { get; } = new();
     public ObservableCollection<SpaceItem> Spaces { get; } = new();
+    public ObservableCollection<SpaceItem> Pods { get; } = new();
+    public ObservableCollection<ConversationItem> PodConversations { get; } = new();
+    public ObservableCollection<PodFileItem> PodFiles { get; } = new();
     public ObservableCollection<ConversationItem> Conversations { get; } = new();
     public ObservableCollection<WorkspaceToolItem> WorkspaceTools { get; } = new();
     public ObservableCollection<ProjectFileItem> ProjectFiles { get; } = new();
@@ -204,6 +210,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    public string PodStatusText { get => _podStatusText; set => SetProperty(ref _podStatusText, value); }
+    public string SelectedPodDescription { get => _selectedPodDescription; set => SetProperty(ref _selectedPodDescription, value); }
+
     public SpaceItem? SelectedSpace
     {
         get => _selectedSpace;
@@ -212,6 +221,27 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _selectedSpace, value) && !_suppressSelectionSideEffects)
             {
                 _ = SyncSessionToNativeAsync();
+                if (value != null && value.Kind == "project" && _selectedPod?.SId != value.SId)
+                {
+                    _selectedPod = value;
+                    RaisePropertyChanged(nameof(SelectedPod));
+                    _ = LoadPodDetailsAsync(value);
+                }
+            }
+        }
+    }
+
+    public SpaceItem? SelectedPod
+    {
+        get => _selectedPod;
+        set
+        {
+            if (SetProperty(ref _selectedPod, value) && !_suppressSelectionSideEffects && value != null)
+            {
+                _selectedSpace = Spaces.FirstOrDefault(s => s.SId == value.SId) ?? _selectedSpace;
+                RaisePropertyChanged(nameof(SelectedSpace));
+                _ = SyncSessionToNativeAsync();
+                _ = LoadPodDetailsAsync(value);
             }
         }
     }
@@ -246,7 +276,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public async Task InitializeAsync()
     {
-        AppendLog($"DustCode Desktop 2.0.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
+        AppendLog($"DustCode Desktop 2.1.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
         await RefreshFromConfigAsync();
         await RefreshProjectTreeAsync();
     }
@@ -434,11 +464,24 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             {
                 string prevSpaceId = SelectedSpace?.SId ?? "";
                 Spaces.Clear();
+                Pods.Clear();
                 Spaces.Add(new SpaceItem { SId = "", Name = "General (No Pod)", Kind = "none" });
                 foreach (var s in sArr.EnumerateArray())
                 {
                     string kind = GetStr(s, "kind");
-                    if (kind == "project" || kind == "regular" || kind == "global")
+                    if (kind == "project")
+                    {
+                        var podItem = new SpaceItem
+                        {
+                            SId = GetStr(s, "sId"),
+                            Name = GetStr(s, "name"),
+                            Kind = kind,
+                            IsRestricted = GetBool(s, "isRestricted"),
+                        };
+                        Spaces.Add(podItem);
+                        Pods.Add(podItem);
+                    }
+                    else if (kind == "regular" || kind == "global")
                     {
                         Spaces.Add(new SpaceItem
                         {
@@ -450,6 +493,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     }
                 }
                 SelectedSpace = Spaces.FirstOrDefault(x => x.SId == prevSpaceId) ?? Spaces[0];
+                PodStatusText = Pods.Count > 0
+                    ? $"{Pods.Count} Pod(s) available in this workspace"
+                    : "No Pods found in this workspace (or restricted).";
+                if (Pods.Count > 0 && (_selectedPod == null || Pods.All(p => p.SId != _selectedPod.SId)))
+                {
+                    _selectedPod = Pods[0];
+                    RaisePropertyChanged(nameof(SelectedPod));
+                }
             }
             finally
             {
@@ -465,8 +516,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             SId = "local_coding",
             Name = "DustCode Local Coding Tools",
             ServerType = IsMcpActive ? "client-mcp" : "local-bridge",
-            Description = "read_file, write_file, edit_file, delete_file, list_dir, glob_files, grep_search, run_command",
-            ToolCount = 8,
+            Description = "get_project_info, read_file, write_file, edit_file, delete_file, list_dir, glob_files, grep_search, run_command",
+            ToolCount = 9,
         });
         if (GetBool(toolsRes, "ok") && toolsRes.TryGetProperty("tools", out var tArr))
         {
@@ -506,7 +557,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         await SyncSessionToNativeAsync();
-        StatusBarText = $"Connected to {SelectedWorkspace?.Name ?? activeWsId} ({Agents.Count} agents, {WorkspaceTools.Count} tool servers)";
+        if (_selectedPod != null)
+        {
+            await LoadPodDetailsAsync(_selectedPod);
+        }
+        StatusBarText = $"Connected to {SelectedWorkspace?.Name ?? activeWsId} ({Agents.Count} agents, {Pods.Count} Pods, {WorkspaceTools.Count} tool servers)";
     }
 
     private async Task SwitchWorkspaceAsync(WorkspaceItem ws)
@@ -875,6 +930,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void ApplyConversationFilter()
     {
+        Pods.Clear();
+        PodConversations.Clear();
+        PodFiles.Clear();
         Conversations.Clear();
         string q = _conversationFilterText.Trim();
         foreach (var item in _allConversations)
@@ -990,6 +1048,140 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             ? TerminalOutput[^8000..]
             : TerminalOutput;
         PromptText = $"Diagnose and fix the errors from this terminal output in my project:\n\n```\n{tail.Trim()}\n```";
+    }
+
+
+    public async Task LoadPodDetailsAsync(SpaceItem pod)
+    {
+        if (pod == null || string.IsNullOrEmpty(pod.SId)) return;
+        PodStatusText = $"Loading Pod '{pod.Name}'...";
+        JsonElement res = await _bridge.CallAsync(new { cmd = "get_pod_details", podId = pod.SId });
+        if (!GetBool(res, "ok"))
+        {
+            PodStatusText = "Failed to load Pod: " + GetStr(res, "error");
+            return;
+        }
+        SelectedPodDescription = GetStr(res, "description");
+        PodConversations.Clear();
+        if (res.TryGetProperty("conversations", out var cArr) && cArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var c in cArr.EnumerateArray())
+            {
+                PodConversations.Add(new ConversationItem
+                {
+                    SId = GetStr(c, "sId"),
+                    Title = GetStr(c, "title", "Untitled conversation"),
+                    SpaceId = pod.SId,
+                    Updated = GetLong(c, "updated"),
+                });
+            }
+        }
+        PodFiles.Clear();
+        if (res.TryGetProperty("files", out var fArr) && fArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var f in fArr.EnumerateArray())
+            {
+                PodFiles.Add(new PodFileItem
+                {
+                    FileName = GetStr(f, "fileName"),
+                    Path = GetStr(f, "path"),
+                    ContentType = GetStr(f, "contentType"),
+                    FileId = GetStr(f, "fileId"),
+                    SizeBytes = GetLong(f, "sizeBytes"),
+                    IsDirectory = GetBool(f, "isDirectory"),
+                });
+            }
+        }
+        PodStatusText = $"Pod '{pod.Name}': {PodConversations.Count} chat(s), {PodFiles.Count} file(s)";
+    }
+
+    public async Task StartNewPodChatAsync(SpaceItem? pod)
+    {
+        if (pod != null && pod.Kind == "project")
+        {
+            SelectedSpace = Spaces.FirstOrDefault(s => s.SId == pod.SId) ?? pod;
+            await SyncSessionToNativeAsync();
+        }
+        StartNewConversation();
+        if (pod != null)
+        {
+            ActiveConversationTitle = $"New chat in Pod: {pod.Name}";
+            StatusBarText = $"New conversation scoped to Pod '{pod.Name}'.";
+        }
+    }
+
+    public async Task OpenPodFileAsync(PodFileItem file)
+    {
+        if (file == null || file.IsDirectory) return;
+        if (string.IsNullOrEmpty(file.FileId))
+        {
+            StatusBarText = $"Pod file '{file.Path}' has no downloadable fileId (use a Pod agent to read it).";
+            return;
+        }
+        StatusBarText = $"Downloading Pod file {file.Path}...";
+        JsonElement res = await _bridge.CallAsync(new { cmd = "download_dust_file", fileId = file.FileId });
+        if (!GetBool(res, "ok"))
+        {
+            StatusBarText = "Pod file download failed: " + GetStr(res, "error");
+            return;
+        }
+        SelectedFilePath = $"[Pod] {file.Path}";
+        _editorContent = GetStr(res, "content");
+        RaisePropertyChanged(nameof(EditorContent));
+        EditorDirty = false;
+        IsWorkbenchVisible = true;
+        StatusBarText = $"Opened Pod file preview: {file.Path}";
+    }
+
+    public async Task UploadFileToPodAsync(SpaceItem pod, string localFilePath)
+    {
+        if (pod == null || string.IsNullOrEmpty(pod.SId)) return;
+        string relName = Path.GetFileName(localFilePath);
+        StatusBarText = $"Uploading {relName} to Pod '{pod.Name}'...";
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "upload_pod_file",
+            podId = pod.SId,
+            localPath = localFilePath,
+            podPath = relName,
+        });
+        if (!GetBool(res, "ok"))
+        {
+            StatusBarText = "Pod upload failed: " + GetStr(res, "error");
+            return;
+        }
+        StatusBarText = $"Uploaded {relName} into Pod '{pod.Name}'.";
+        await LoadPodDetailsAsync(pod);
+    }
+
+    public async Task RevertDiffAsync(DiffRecord? diff)
+    {
+        if (diff == null || !diff.CanRevert) return;
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "local_revert_file",
+            path = diff.EditedPath,
+            previousContent = diff.PreviousContent,
+            hadPreviousFile = diff.HadPreviousFile,
+        });
+        if (!GetBool(res, "ok"))
+        {
+            StatusBarText = "Revert failed: " + GetStr(res, "error");
+            return;
+        }
+        StatusBarText = $"Reverted {diff.EditedPath} ({GetStr(res, "reverted")}).";
+        AppendLog(StatusBarText);
+        await RefreshProjectTreeAsync();
+        if (SelectedFilePath == diff.EditedPath && diff.HadPreviousFile)
+        {
+            await OpenProjectFileAsync(diff.EditedPath);
+        }
+    }
+
+    public async Task RunQuickTerminalCommandAsync(string command)
+    {
+        TerminalCommand = command;
+        await RunTerminalCommandAsync();
     }
 
     public async Task LogoutAsync()
@@ -1111,7 +1303,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
                 if (!string.IsNullOrWhiteSpace(diff))
                 {
-                    var rec = new DiffRecord { Source = $"AI: {tname}", DiffText = diff };
+                    var rec = new DiffRecord
+                    {
+                        Source = $"AI: {tname}" + (string.IsNullOrEmpty(GetStr(ev, "editedPath")) ? "" : $" ({GetStr(ev, "editedPath")})"),
+                        DiffText = diff,
+                        EditedPath = GetStr(ev, "editedPath"),
+                        PreviousContent = GetStr(ev, "previousContent"),
+                        HadPreviousFile = GetBool(ev, "hadPreviousFile", true),
+                    };
                     SessionDiffs.Insert(0, rec);
                     SelectedDiff = rec;
                     _ = RefreshProjectTreeAsync();

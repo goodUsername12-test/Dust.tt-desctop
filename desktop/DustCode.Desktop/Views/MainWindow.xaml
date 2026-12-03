@@ -105,7 +105,78 @@
                             </Grid>
                         </TabItem>
 
-                        <!-- Tab 2: Local Project Explorer -->
+
+                        <!-- Tab 2: Workspace Pods (Projects) -->
+                        <TabItem Header="Pods">
+                            <Grid Margin="0,8,0,0">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="110" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                </Grid.RowDefinitions>
+                                <TextBlock Grid.Row="0" Text="{Binding PodStatusText}" FontSize="11" Foreground="{StaticResource AccentBlue}" TextWrapping="Wrap" Margin="0,0,0,6" />
+                                <ListBox Grid.Row="1" ItemsSource="{Binding Pods}" SelectedItem="{Binding SelectedPod}"
+                                         Style="{StaticResource DarkListBox}" Margin="0,0,0,6">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel>
+                                                <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding SId}" FontSize="10" Foreground="{StaticResource TextMuted}" />
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+
+                                <StackPanel Grid.Row="2" Margin="0,2,0,4">
+                                    <TextBlock Text="{Binding SelectedPodDescription}" FontSize="10.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"
+                                               Visibility="{Binding SelectedPodDescription, Converter={StaticResource StrToVis}}" Margin="0,0,0,6" />
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button Grid.Column="0" Content="+ New Pod Chat" Style="{StaticResource PrimaryButton}" FontSize="11" Padding="8,4" Click="BtnNewPodChat_Click" />
+                                        <Button Grid.Column="1" Content="Upload File" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="8,4" Margin="6,0,0,0" Click="BtnUploadPodFile_Click" />
+                                    </Grid>
+                                    <TextBlock Text="Pod Conversations" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,2" />
+                                </StackPanel>
+
+                                <ListBox Grid.Row="3" ItemsSource="{Binding PodConversations}" Style="{StaticResource DarkListBox}"
+                                         SelectionChanged="LstPodConversations_SelectionChanged">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding Title}" FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+
+                                <TextBlock Grid.Row="4" Text="Pod Files (double-click to preview)" FontSize="10.5" FontWeight="SemiBold"
+                                           Foreground="{StaticResource TextSecondary}" Margin="0,6,0,2" />
+
+                                <ListBox Grid.Row="5" ItemsSource="{Binding PodFiles}" Style="{StaticResource DarkListBox}"
+                                         MouseDoubleClick="LstPodFiles_MouseDoubleClick">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="{Binding Icon}" FontFamily="Consolas" FontSize="10" Foreground="{StaticResource AccentGreen}" Margin="0,0,6,0" />
+                                                <TextBlock Grid.Column="1" Text="{Binding Path}" FontFamily="Consolas" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Grid.Column="2" Text="{Binding SizeText}" FontSize="10" Foreground="{StaticResource TextMuted}" Margin="6,0,0,0" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                            </Grid>
+                        </TabItem>
+
+                        <!-- Tab 3: Local Project Explorer -->
                         <TabItem Header="Files">
                             <Grid Margin="0,8,0,0">
                                 <Grid.RowDefinitions>
@@ -529,7 +600,8 @@
                     <TabItem Header="Diffs">
                         <Grid Margin="0,8,0,0">
                             <Grid.RowDefinitions>
-                                <RowDefinition Height="140" />
+                                <RowDefinition Height="130" />
+                                <RowDefinition Height="Auto" />
                                 <RowDefinition Height="*" />
                             </Grid.RowDefinitions>
                             <ListBox Grid.Row="0" ItemsSource="{Binding SessionDiffs}" SelectedItem="{Binding SelectedDiff}"
@@ -540,7 +612,11 @@
                                     </DataTemplate>
                                 </ListBox.ItemTemplate>
                             </ListBox>
-                            <TextBox Grid.Row="1" Text="{Binding SelectedDiff.DiffText, Mode=OneWay}" IsReadOnly="True"
+                            <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,6">
+                                <Button Content="Revert Selected File" Style="{StaticResource DangerButton}" FontSize="11" Padding="10,4" Margin="0,0,6,0" Click="BtnRevertDiff_Click" />
+                                <Button Content="Copy Diff" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="10,4" Click="BtnCopyDiff_Click" />
+                            </StackPanel>
+                            <TextBox Grid.Row="2" Text="{Binding SelectedDiff.DiffText, Mode=OneWay}" IsReadOnly="True"
                                      Style="{StaticResource DarkTextBox}" FontFamily="Consolas" FontSize="11.5"
                                      TextWrapping="NoWrap" Foreground="#A5D6FF"
                                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" />
@@ -567,7 +643,9 @@
                                         Padding="12,5" Click="BtnRunTerm_Click" />
                             </Grid>
                             <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,6">
-                                <Button Content="Send Output to AI" Style="{StaticResource SecondaryButton}" FontSize="11" Margin="0,0,6,0" Click="BtnSendTermToAi_Click" />
+                                <Button Content="Send Output to AI" Style="{StaticResource PrimaryButton}" FontSize="11" Padding="10,4" Margin="0,0,6,0" Click="BtnSendTermToAi_Click" />
+                                <Button Content="git status" Style="{StaticResource SecondaryButton}" FontSize="11" Margin="0,0,6,0" Click="BtnGitStatus_Click" />
+                                <Button Content="git diff" Style="{StaticResource SecondaryButton}" FontSize="11" Margin="0,0,6,0" Click="BtnGitDiff_Click" />
                                 <Button Content="Clear" Style="{StaticResource SecondaryButton}" FontSize="11" Click="BtnClearTerm_Click" />
                             </StackPanel>
                             <TextBox Grid.Row="2" Text="{Binding TerminalOutput, Mode=OneWay}" IsReadOnly="True"

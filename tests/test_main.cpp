@@ -263,10 +263,25 @@ private:
             send_json(client_fd, 200, R"({"conversations":[{"sId":"conv_hist_1","title":"Build Desktop App","visibility":"unlisted","created":1733000000,"updated":1733000100}]})");
         } else if (method == "GET" && target.find("/spaces/spc_global/mcp_server_views") != std::string::npos) {
             send_json(client_fd, 200, R"({"serverViews":[{"sId":"msv_gh","spaceId":"spc_global","name":"GitHub","serverType":"internal","server":{"sId":"srv_gh","name":"github","description":"GitHub workspace integration","tools":[{"name":"list_issues","description":"List issues","readOnlyHint":true}]}}]})");
+        } else if (method == "GET" && target.find("/spaces/vlt_proj1/project_metadata") != std::string::npos) {
+            send_json(client_fd, 200, R"({"metadata":{"description":"Continue engineering pod","archivedAt":null}})");
+        } else if (method == "GET" && target.find("/spaces/vlt_proj1/conversations") != std::string::npos) {
+            send_json(client_fd, 200, R"({"conversations":[{"sId":"conv_hist_1","title":"Pod Thread 1","visibility":"unlisted","created":1733000000,"updated":1733000200}]})");
+        } else if (method == "GET" && target.find("/spaces/vlt_proj1/project_files") != std::string::npos) {
+            send_json(client_fd, 200, R"({"files":[{"isDirectory":false,"fileName":"spec.md","path":"notes/spec.md","sizeBytes":42,"contentType":"text/markdown","fileId":"fil_pod_1"}]})");
         } else if (method == "GET" && target.find("/spaces") != std::string::npos) {
             send_json(client_fd, 200, R"({"spaces":[{"sId":"spc_global","name":"Company Data","kind":"global","isRestricted":false},{"sId":"vlt_proj1","name":"Continue","kind":"project","isRestricted":true}]})");
         } else if (method == "GET" && target.find("/skills") != std::string::npos) {
             send_json(client_fd, 200, R"({"skills":[{"sId":"sk_1","name":"Computer","userFacingDescription":"Run code in sandbox","status":"active","availability":"users_and_agents"}]})");
+        } else if (method == "POST" && target.find("/pods/vlt_proj1/files/") != std::string::npos) {
+            send_json(client_fd, 200, R"({"file":{"sId":"fil_pod_up_1","fileName":"demo.cpp","path":"demo.cpp","contentType":"text/plain","status":"ready"}})");
+        } else if (method == "GET" && target.find("/files/fil_pod_1") != std::string::npos) {
+            std::string body_txt = "# Pod Spec\nHello from Pod file";
+            std::ostringstream oss;
+            oss << "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: " << body_txt.size() << "\r\nConnection: close\r\n\r\n" << body_txt;
+            send_all(client_fd, oss.str());
+        } else if (method == "POST" && target.find("/content_fragments") != std::string::npos) {
+            send_json(client_fd, 200, R"({"contentFragment":{"sId":"cf_1"}})");
         } else if (method == "GET" && target.find("/pods/vlt_proj1/files") != std::string::npos) {
             send_json(client_fd, 200, R"({"files":["README.md","notes/plan.md"]})");
         } else if (method == "POST" && target.find("/files/upload_bin") != std::string::npos) {
@@ -286,6 +301,15 @@ private:
             Json resp = Json::object();
             Json conv = Json::object();
             conv.set("sId", "conv_test_001");
+            Json c_groups = Json::array();
+            Json g1 = Json::array();
+            Json am0 = Json::object();
+            am0.set("sId", "amsg_1");
+            am0.set("type", "agent_message");
+            am0.set("parentMessageId", "umsg_001");
+            g1.push_back(std::move(am0));
+            c_groups.push_back(std::move(g1));
+            conv.set("content", std::move(c_groups));
             resp.set("conversation", std::move(conv));
             Json msg = Json::object();
             msg.set("sId", "umsg_001");
@@ -312,7 +336,7 @@ private:
             ++validate_action_calls;
             { std::lock_guard<std::mutex> lk(data_mutex); last_validate_body = body; }
             send_json(client_fd, 200, R"({"success":true})");
-        } else if (method == "GET" && target.find("/assistant/conversations/conv_test_001/events") != std::string::npos) {
+        } else if (method == "GET" && target.find("/assistant/conversations/conv_test_001") != std::string::npos && target.find("/events") != std::string::npos) {
             std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
             send_all(client_fd, hdr);
             send_chunk(client_fd, ":connect\n\n");
@@ -765,7 +789,7 @@ void test_oauth_models_spaces_and_native_bridge() {
     std::filesystem::create_directories(tmp_dir, ec);
     std::filesystem::path cfg_path = tmp_dir / "config.json";
 
-    CHECK(std::string(dc_version()) == "2.0.0");
+    CHECK(std::string(dc_version()) == "2.1.0");
     DcHandle* h = dc_create(cfg_path.string().c_str(), tmp_dir.string().c_str());
     CHECK(h != nullptr);
 
@@ -935,7 +959,51 @@ void test_oauth_models_spaces_and_native_bridge() {
             CHECK(server.last_create_conv_body.find("\"spaceId\":\"vlt_proj1\"") != std::string::npos);
             CHECK(server.last_create_conv_body.find("fil_uploaded_1") != std::string::npos);
             CHECK(server.last_validate_body.find("\"approved\":\"approved\"") != std::string::npos);
+            // Regression test for Dust.tt HTTP 400 ("This origin is not allowed. Remove the origin from the context property.")
+            CHECK(server.last_create_conv_body.find("\"origin\"") == std::string::npos);
         }
+
+        // Verify Pod details (metadata + pod conversations + pod files), pod upload, file download, and local_revert_file
+        Json r_pod = call_bridge(Json::parse(R"({"cmd":"get_pod_details","podId":"vlt_proj1"})").value());
+        CHECK(r_pod.get("ok").as_bool(false));
+        CHECK(r_pod.get("description").as_string_or("") == "Continue engineering pod");
+        CHECK(r_pod.get("conversations").size() == 1);
+        CHECK(r_pod.get("files").size() == 1);
+        CHECK(r_pod.get("files").at_index(0).get("fileId").as_string_or("") == "fil_pod_1");
+
+        Json r_dl = call_bridge(Json::parse(R"({"cmd":"download_dust_file","fileId":"fil_pod_1"})").value());
+        CHECK(r_dl.get("ok").as_bool(false));
+        CHECK(r_dl.get("content").as_string_or("").find("Hello from Pod file") != std::string::npos);
+
+        Json up_pod = Json::object();
+        up_pod.set("cmd", "upload_pod_file");
+        up_pod.set("podId", "vlt_proj1");
+        up_pod.set("localPath", (tmp_dir / "demo.cpp").string());
+        up_pod.set("podPath", "demo.cpp");
+        Json r_pup = call_bridge(up_pod);
+        CHECK(r_pup.get("ok").as_bool(false));
+        CHECK(r_pup.get("fileId").as_string_or("") == "fil_pod_up_1");
+
+        // Verify get_project_info tool & local_revert_file
+        LocalToolExecutor t_exec(tmp_dir, ApprovalMode::FullAuto, false, 15);
+        ToolExecutionResult pinfo = t_exec.execute("get_project_info", Json::object());
+        CHECK(pinfo.ok);
+        CHECK(pinfo.output.find("Project root:") != std::string::npos);
+
+        ToolExecutionResult edit_r = t_exec.execute("edit_file", Json::parse(R"({"path":"demo.cpp","old_string":"return 0;","new_string":"return 42;"})").value());
+        CHECK(edit_r.ok);
+        CHECK(edit_r.edited_path == "demo.cpp");
+        CHECK(edit_r.previous_content.find("return 0;") != std::string::npos);
+
+        Json rev_req = Json::object();
+        rev_req.set("cmd", "local_revert_file");
+        rev_req.set("path", edit_r.edited_path);
+        rev_req.set("previousContent", edit_r.previous_content);
+        rev_req.set("hadPreviousFile", edit_r.had_previous_file);
+        Json r_rev = call_bridge(rev_req);
+        CHECK(r_rev.get("ok").as_bool(false));
+        Json r_after = call_bridge(Json::parse(R"({"cmd":"local_read_file","path":"demo.cpp"})").value());
+        CHECK(r_after.get("content").as_string_or("").find("return 0;") != std::string::npos);
     }
 
     dc_destroy(h);

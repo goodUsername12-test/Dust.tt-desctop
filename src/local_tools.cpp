@@ -419,6 +419,7 @@ ToolExecutionResult LocalToolExecutor::execute(const std::string& tool_name,
         if (tool_name == "glob_files") return tool_glob_files(args);
         if (tool_name == "grep_search") return tool_grep_search(args);
         if (tool_name == "run_command") return tool_run_command(args, cancel_flag);
+    if (tool_name == "get_project_info") return tool_get_project_info(args);
 
         ToolExecutionResult res;
         res.ok = false;
@@ -518,6 +519,9 @@ ToolExecutionResult LocalToolExecutor::tool_write_file(const Json& args) {
     std::string diff_plain = generate_unified_diff(raw_path, old_content, new_content, 3, false);
     std::string diff_color = generate_unified_diff(raw_path, old_content, new_content, 3, true);
     res.diff_preview = diff_plain;
+    res.edited_path = raw_path;
+    res.previous_content = old_content;
+    res.had_previous_file = existed;
 
     ToolApprovalRequest req;
     req.tool_name = "write_file";
@@ -611,6 +615,9 @@ ToolExecutionResult LocalToolExecutor::tool_edit_file(const Json& args) {
     std::string diff_plain = generate_unified_diff(raw_path, content, updated, 3, false);
     std::string diff_color = generate_unified_diff(raw_path, content, updated, 3, true);
     res.diff_preview = diff_plain;
+    res.edited_path = raw_path;
+    res.previous_content = content;
+    res.had_previous_file = true;
 
     ToolApprovalRequest req;
     req.tool_name = "edit_file";
@@ -1095,21 +1102,67 @@ ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::a
     return res;
 }
 
-Json LocalToolExecutor::mcp_tool_definitions() {
-    Json tools = Json::array();
+ToolExecutionResult LocalToolExecutor::tool_get_project_info(const Json&) {
+    ToolExecutionResult res;
+    std::filesystem::path root = workspace_root();
+    std::ostringstream oss;
+    oss << "Project root: " << root.string() << "\n";
+#ifdef _WIN32
+    oss << "OS: Windows (x64)\n";
+#else
+    oss << "OS: Linux/POSIX\n";
+#endif
+    oss << "Approval mode: " << approval_mode_to_string(approval_mode()) << "\n";
+    oss << "Top-level entries:\n";
+    std::error_code ec;
+    int shown = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (ec || shown >= 40) break;
+        std::string name = entry.path().filename().string();
+        if (should_skip_dir_name(name)) continue;
+        oss << (entry.is_directory(ec) ? "  [dir]  " : "  [file] ") << name << "\n";
+        ++shown;
+    }
+    res.ok = true;
+    res.output = oss.str();
+    return res;
+}
 
+Json LocalToolExecutor::mcp_tool_definitions() {
+    return mcp_tool_definitions_for_workspace("");
+}
+
+Json LocalToolExecutor::mcp_tool_definitions_for_workspace(const std::string& workspace_root_str) {
+    Json tools = Json::array();
+    std::string ctx_suffix = workspace_root_str.empty()
+                                 ? ""
+                                 : (" (Local PC workspace root: " + workspace_root_str + ")");
+
+    // Set stake="never_ask" on local Client-Side MCP tools so Dust dispatches them directly
+    // to DustCode Desktop, where our local approval card (with full unified diffs and
+    // Suggest / Auto-Edit / Full-Auto modes) provides a single clean approval gate with zero double-prompts.
+    {
+        Json p = Json::object();
+        tools.push_back(make_tool_def("get_project_info",
+            "Get the user's open local PC project folder path, OS, and top-level files." + ctx_suffix,
+            std::move(p), {}, "never_ask"));
+    }
     {
         Json p = Json::object();
         p.set("path", prop_string("Path to the file relative to the workspace root (or absolute inside workspace)."));
         p.set("offset", prop_int("1-based starting line number (default: 1)."));
         p.set("limit", prop_int("Maximum number of lines to read (default: 250, max: 2000)."));
-        tools.push_back(make_tool_def("read_file", "Read a text file with line numbers.", std::move(p), {"path"}, "never_ask"));
+        tools.push_back(make_tool_def("read_file",
+            "Read a text file from the user's local PC project with line numbers." + ctx_suffix,
+            std::move(p), {"path"}, "never_ask"));
     }
     {
         Json p = Json::object();
         p.set("path", prop_string("Path to create or overwrite."));
         p.set("content", prop_string("Complete UTF-8 text content to write."));
-        tools.push_back(make_tool_def("write_file", "Create a new file or overwrite an existing file atomically.", std::move(p), {"path", "content"}, "low"));
+        tools.push_back(make_tool_def("write_file",
+            "Create a new file or overwrite an existing file atomically on the user's local PC." + ctx_suffix,
+            std::move(p), {"path", "content"}, "never_ask"));
     }
     {
         Json p = Json::object();
@@ -1117,25 +1170,33 @@ Json LocalToolExecutor::mcp_tool_definitions() {
         p.set("old_string", prop_string("Exact existing text to replace."));
         p.set("new_string", prop_string("Replacement text."));
         p.set("replace_all", prop_bool("If true, replace all occurrences; default false requires a unique match."));
-        tools.push_back(make_tool_def("edit_file", "Perform an exact search-and-replace edit on a file and show a unified diff.", std::move(p), {"path", "old_string", "new_string"}, "low"));
+        tools.push_back(make_tool_def("edit_file",
+            "Perform an exact surgical search-and-replace edit on a local file and return a unified diff." + ctx_suffix,
+            std::move(p), {"path", "old_string", "new_string"}, "never_ask"));
     }
     {
         Json p = Json::object();
         p.set("path", prop_string("Path to the file to delete."));
-        tools.push_back(make_tool_def("delete_file", "Delete a single regular file inside the workspace.", std::move(p), {"path"}, "high"));
+        tools.push_back(make_tool_def("delete_file",
+            "Delete a single regular file inside the user's local workspace." + ctx_suffix,
+            std::move(p), {"path"}, "never_ask"));
     }
     {
         Json p = Json::object();
         p.set("path", prop_string("Directory path (default: '.')."));
         p.set("max_entries", prop_int("Maximum entries to list (default: 200)."));
-        tools.push_back(make_tool_def("list_dir", "List files and subdirectories in a directory.", std::move(p), {}, "never_ask"));
+        tools.push_back(make_tool_def("list_dir",
+            "List files and subdirectories in a directory on the user's local PC." + ctx_suffix,
+            std::move(p), {}, "never_ask"));
     }
     {
         Json p = Json::object();
         p.set("pattern", prop_string("Glob pattern such as '**/*.cpp' or 'src/*.hpp'."));
         p.set("path", prop_string("Base directory to search from (default: '.')."));
         p.set("max_results", prop_int("Maximum matching files (default: 200)."));
-        tools.push_back(make_tool_def("glob_files", "Find files matching a glob pattern.", std::move(p), {"pattern"}, "never_ask"));
+        tools.push_back(make_tool_def("glob_files",
+            "Find files matching a glob pattern inside the user's local project." + ctx_suffix,
+            std::move(p), {"pattern"}, "never_ask"));
     }
     {
         Json p = Json::object();
@@ -1143,14 +1204,18 @@ Json LocalToolExecutor::mcp_tool_definitions() {
         p.set("path", prop_string("File or directory to search in (default: '.')."));
         p.set("case_insensitive", prop_bool("Case-insensitive matching (default: false)."));
         p.set("max_results", prop_int("Maximum matching lines (default: 100)."));
-        tools.push_back(make_tool_def("grep_search", "Search text files for a regular expression.", std::move(p), {"pattern"}, "never_ask"));
+        tools.push_back(make_tool_def("grep_search",
+            "Search local project text files for a regular expression." + ctx_suffix,
+            std::move(p), {"pattern"}, "never_ask"));
     }
     {
         Json p = Json::object();
         p.set("command", prop_string("Shell command to execute locally (cmd.exe /C on Windows, /bin/sh -c on POSIX)."));
         p.set("cwd", prop_string("Working directory (default: '.')."));
         p.set("timeout_sec", prop_int("Command timeout in seconds (default: 60, max: 600)."));
-        tools.push_back(make_tool_def("run_command", "Execute a shell command locally on the user's machine and return exit code and output.", std::move(p), {"command"}, "high"));
+        tools.push_back(make_tool_def("run_command",
+            "Execute a build, test, git, or shell command on the user's local PC and return exit code and output." + ctx_suffix,
+            std::move(p), {"command"}, "never_ask"));
     }
 
     return tools;
@@ -1159,12 +1224,13 @@ Json LocalToolExecutor::mcp_tool_definitions() {
 std::string LocalToolExecutor::build_fallback_tool_prompt() const {
     std::ostringstream oss;
     oss << "[DustCode Local PC Bridge Active]\n"
-        << "Workspace root: " << workspace_root_.string() << "\n"
+        << "Workspace root: " << workspace_root().string() << "\n"
         << "You can continue using all your Dust workspace tools (such as GitHub, company data, web search) normally.\n"
         << "In addition, to inspect/edit files or run commands on the user's local PC, emit one or more blocks using this exact XML tag format:\n"
         << "<dustcode_tool>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</dustcode_tool>\n"
         << "Wait for the user's local client to reply with <dustcode_tool_result> before assuming any local tool succeeded.\n"
         << "Available local tools:\n"
+        << "- get_project_info()\n"
         << "- read_file(path, offset?, limit?)\n"
         << "- write_file(path, content)\n"
         << "- edit_file(path, old_string, new_string, replace_all?)\n"

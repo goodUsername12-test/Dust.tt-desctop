@@ -204,11 +204,27 @@ public sealed class ChatMessageItem : ObservableObject
     public void NotifyToolsChanged() => RaisePropertyChanged(nameof(HasToolActivities));
 }
 
+public sealed class PodFileItem
+{
+    public string FileName { get; init; } = "";
+    public string Path { get; init; } = "";
+    public string ContentType { get; init; } = "";
+    public string FileId { get; init; } = "";
+    public long SizeBytes { get; init; }
+    public bool IsDirectory { get; init; }
+    public string Icon => IsDirectory ? "[DIR]" : "POD";
+    public string SizeText => IsDirectory || SizeBytes <= 0 ? "" : (SizeBytes < 1024 ? $"{SizeBytes} B" : $"{SizeBytes / 1024.0:F1} KB");
+}
+
 public sealed class DiffRecord
 {
     public string Timestamp { get; init; } = DateTime.Now.ToString("HH:mm:ss");
     public string Source { get; init; } = "";
     public string DiffText { get; init; } = "";
+    public string EditedPath { get; init; } = "";
+    public string PreviousContent { get; init; } = "";
+    public bool HadPreviousFile { get; init; }
+    public bool CanRevert => !string.IsNullOrEmpty(EditedPath);
     public string Title => $"{Timestamp}  -  {Source}";
 }
 

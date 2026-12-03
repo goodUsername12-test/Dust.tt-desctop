@@ -31,6 +31,9 @@ struct ToolExecutionResult {
     bool denied = false;
     std::string output;
     std::string diff_preview;
+    std::string edited_path;
+    std::string previous_content;
+    bool had_previous_file = false;
 };
 
 class LocalToolExecutor {
@@ -58,6 +61,7 @@ public:
 
     // MCP `tools/list` definitions (exact JSON Schema for Dust Client-Side MCP).
     static Json mcp_tool_definitions();
+    static Json mcp_tool_definitions_for_workspace(const std::string& workspace_root_str);
 
     // Concise protocol prompt for API-key fallback autonomous tool loop.
     std::string build_fallback_tool_prompt() const;
@@ -79,6 +83,7 @@ private:
     ToolExecutionResult tool_glob_files(const Json& args);
     ToolExecutionResult tool_grep_search(const Json& args);
     ToolExecutionResult tool_run_command(const Json& args, std::atomic<bool>* cancel_flag);
+    ToolExecutionResult tool_get_project_info(const Json& args);
 
     std::filesystem::path workspace_root_;
     mutable std::mutex mutex_;

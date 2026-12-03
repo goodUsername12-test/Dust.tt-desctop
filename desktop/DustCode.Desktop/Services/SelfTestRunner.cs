@@ -47,7 +47,7 @@ public static class SelfTestRunner
         // 1. Verify bundled C++20 native DLL loads cleanly (even when dustcode.exe is copied alone to an empty folder!)
         string nativeVer = NativeBridge.GetVersion();
         Console.WriteLine($"Native C++20 Core version: {nativeVer}");
-        Check(nativeVer == "2.0.0", "Native C++20 core version == 2.0.0");
+        Check(nativeVer == "2.1.0", "Native C++20 core version == 2.1.0");
 
         // 2. Verify Dust model catalog completeness
         var models = DustModelCatalog.CreateDefaultModels();
@@ -132,7 +132,31 @@ public static class SelfTestRunner
                 else if (method == "GET" && path.EndsWith("/spaces"))
                 {
                     ctx.Response.ContentType = "application/json";
-                    payload = Encoding.UTF8.GetBytes("{\"spaces\":[{\"sId\":\"spc_g\",\"name\":\"Company Data\",\"kind\":\"global\",\"isRestricted\":false}]}");
+                    payload = Encoding.UTF8.GetBytes("{\"spaces\":[{\"sId\":\"spc_g\",\"name\":\"Company Data\",\"kind\":\"global\",\"isRestricted\":false},{\"sId\":\"vlt_pod1\",\"name\":\"Continue\",\"kind\":\"project\",\"isRestricted\":true}]}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/spaces/vlt_pod1/project_metadata"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"metadata\":{\"description\":\"Windows test pod\",\"archivedAt\":null}}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/spaces/vlt_pod1/conversations"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"conversations\":[{\"sId\":\"conv_win_1\",\"title\":\"Pod Chat 1\",\"visibility\":\"unlisted\",\"created\":1733000000}]}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/spaces/vlt_pod1/project_files"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"files\":[{\"isDirectory\":false,\"fileName\":\"plan.md\",\"path\":\"plan.md\",\"sizeBytes\":16,\"contentType\":\"text/markdown\",\"fileId\":\"fil_p1\"}]}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/files/fil_p1"))
+                {
+                    ctx.Response.ContentType = "text/markdown";
+                    payload = Encoding.UTF8.GetBytes("# Windows Pod File");
                     await ctx.Response.OutputStream.WriteAsync(payload);
                 }
                 else if (method == "GET" && path.Contains("/mcp_server_views"))
@@ -169,7 +193,7 @@ public static class SelfTestRunner
                 {
                     lastCreateBody = body;
                     ctx.Response.ContentType = "application/json";
-                    payload = Encoding.UTF8.GetBytes("{\"conversation\":{\"sId\":\"conv_win_1\"},\"message\":{\"sId\":\"um_1\"}}");
+                    payload = Encoding.UTF8.GetBytes("{\"conversation\":{\"sId\":\"conv_win_1\",\"content\":[[{\"sId\":\"am_1\",\"type\":\"agent_message\",\"parentMessageId\":\"um_1\"}]]},\"message\":{\"sId\":\"um_1\"}}");
                     await ctx.Response.OutputStream.WriteAsync(payload);
                 }
                 else if (method == "POST" && path.Contains("/validate-action"))
@@ -179,7 +203,7 @@ public static class SelfTestRunner
                     payload = Encoding.UTF8.GetBytes("{\"success\":true}");
                     await ctx.Response.OutputStream.WriteAsync(payload);
                 }
-                else if (method == "GET" && path.Contains("/assistant/conversations/conv_win_1/events"))
+                else if (method == "GET" && path.Contains("/assistant/conversations/conv_win_1/messages/am_1/events"))
                 {
                     ctx.Response.ContentType = "text/event-stream";
                     string sse = ":connect\n\n" +
@@ -275,6 +299,11 @@ public static class SelfTestRunner
             Check(streamedTokens.Contains("Hello from Windows DustCode!"), "SSE streamed tokens received across C++->C# boundary");
             Check(lastCreateBody.Contains("claude-sonnet-5-5"), "modelSelection sent to Dust API");
             Check(lastValidateBody.Contains("\"approved\":\"approved\""), "validate-action sent exact Dust string enum 'approved'");
+            Check(!lastCreateBody.Contains("\"origin\""), "context MUST NOT contain disallowed origin property");
+            var rPod = bridge.CallSync(new { cmd = "get_pod_details", podId = "vlt_pod1" });
+            Check(rPod.GetProperty("ok").GetBoolean() && rPod.GetProperty("files").GetArrayLength() == 1 && rPod.GetProperty("conversations").GetArrayLength() == 1, "get_pod_details loads Pod conversations & files");
+            var rDl = bridge.CallSync(new { cmd = "download_dust_file", fileId = "fil_p1" });
+            Check(rDl.GetProperty("ok").GetBoolean() && rDl.GetProperty("content").GetString()?.Contains("Windows Pod File") == true, "download_dust_file downloads Pod file content");
 
             // 4. Verify WPF XAML resources, App, MainViewModel, MainWindow, and LoginDialog instantiate without any XAML/binding exceptions!
             try

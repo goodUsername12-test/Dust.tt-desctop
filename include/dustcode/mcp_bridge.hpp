@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace dustcode {
 
@@ -28,8 +29,6 @@ public:
 
     void set_tool_activity_callback(ToolActivityCallback cb);
 
-    // Attempts to register a client-side MCP server with Dust (requires OAuth user token).
-    // Returns true if native client-side MCP is active; false if unsupported (e.g. API key 401/403).
     bool start(const std::string& server_name = "dustcode-desktop", int heartbeat_interval_sec = 90,
                std::string* error_out = nullptr);
 
@@ -44,6 +43,7 @@ public:
 private:
     void heartbeat_loop(int interval_sec);
     void sse_loop();
+    void dispatch_rpc_async(const std::string& sid, const Json& rpc);
     void log(const std::string& msg);
 
     const DustApiClient& api_;
@@ -60,6 +60,9 @@ private:
     std::atomic<bool> stop_flag_{false};
     std::mutex cv_mutex_;
     std::condition_variable cv_;
+
+    std::mutex workers_mutex_;
+    std::vector<std::thread> tool_workers_;
 
     std::thread heartbeat_thread_;
     std::thread sse_thread_;
