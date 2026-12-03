@@ -1385,9 +1385,7 @@ void test_v24_os_sandbox_codex_tools_instructions_and_github() {
         CHECK(ir.ok);
 
         ToolExecutionResult gs = exec.execute("git_status", Json::object());
-        if (!gs.ok) std::cerr << "[DEBUG git_init] " << ir.output << "
-[DEBUG git_status] " << gs.output << "
-";
+        if (!gs.ok) std::cerr << "[DEBUG git_init] " << ir.output << "\n[DEBUG git_status] " << gs.output << "\n";
         CHECK(gs.ok && gs.output.find("created.txt") != std::string::npos);
 
         Json gc = Json::object();
