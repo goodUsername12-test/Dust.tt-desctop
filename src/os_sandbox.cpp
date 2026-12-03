@@ -370,6 +370,14 @@ std::vector<wchar_t> build_sanitized_win_env(SandboxPolicy policy,
             entries.push_back(L"GIT_CONFIG_KEY_0=safe.directory");
             entries.push_back(L"GIT_CONFIG_VALUE_0=*");
         }
+        if (policy == SandboxPolicy::ReadOnly || policy == SandboxPolicy::WorkspaceWrite) {
+            entries.push_back(L"HTTP_PROXY=http://127.0.0.1:9");
+            entries.push_back(L"HTTPS_PROXY=http://127.0.0.1:9");
+            entries.push_back(L"ALL_PROXY=http://127.0.0.1:9");
+            entries.push_back(L"GIT_HTTPS_PROXY=http://127.0.0.1:9");
+            entries.push_back(L"NO_PROXY=localhost,127.0.0.1,::1");
+            entries.push_back(L"GIT_SSH_COMMAND=cmd /c exit 1");
+        }
         entries.push_back(L"DUSTCODE_SANDBOX=" + utf8_to_wide(sandbox_policy_to_string(policy)));
     }
 
@@ -578,18 +586,37 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
                 }
             }
 
-            std::vector<BYTE> restricted_wellknown(SECURITY_MAX_SID_SIZE);
-            DWORD rw_sz = SECURITY_MAX_SID_SIZE;
-            bool has_wk = CreateWellKnownSid(WinRestrictedCodeSid, nullptr, restricted_wellknown.data(), &rw_sz) != FALSE;
+            // Extract current session Logon SID (required by conhost.exe / WinSta0 so child processes never hang)
+            std::vector<BYTE> logon_buf;
+            PSID logon_sid = nullptr;
+            DWORD logon_len = 0;
+            GetTokenInformation(cur_tok, TokenLogonSid, nullptr, 0, &logon_len);
+            if (logon_len > 0) {
+                logon_buf.resize(logon_len);
+                if (GetTokenInformation(cur_tok, TokenLogonSid, logon_buf.data(), logon_len, &logon_len)) {
+                    auto* tg = reinterpret_cast<TOKEN_GROUPS*>(logon_buf.data());
+                    if (tg->GroupCount > 0) logon_sid = tg->Groups[0].Sid;
+                }
+            }
 
-            SID_AND_ATTRIBUTES restrict_list[2]{};
+            std::vector<BYTE> world_sid_buf(SECURITY_MAX_SID_SIZE);
+            DWORD world_sz = SECURITY_MAX_SID_SIZE;
+            bool has_world = CreateWellKnownSid(WinWorldSid, nullptr, world_sid_buf.data(), &world_sz) != FALSE;
+
+            // Codex WRITE_RESTRICTED SID list: [custom_sandbox_sid, TokenLogonSid, Everyone (WinWorldSid)]
+            SID_AND_ATTRIBUTES restrict_list[3]{};
             DWORD restrict_count = 0;
             if (has_custom_sid && rt_acl_ok) {
                 restrict_list[restrict_count].Sid = custom_sid;
                 restrict_list[restrict_count].Attributes = 0;
                 ++restrict_count;
-                if (has_wk) {
-                    restrict_list[restrict_count].Sid = restricted_wellknown.data();
+                if (logon_sid) {
+                    restrict_list[restrict_count].Sid = logon_sid;
+                    restrict_list[restrict_count].Attributes = 0;
+                    ++restrict_count;
+                }
+                if (has_world) {
+                    restrict_list[restrict_count].Sid = world_sid_buf.data();
                     restrict_list[restrict_count].Attributes = 0;
                     ++restrict_count;
                 }
