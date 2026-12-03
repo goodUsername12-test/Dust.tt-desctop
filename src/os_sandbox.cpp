@@ -119,7 +119,7 @@ bool is_bare_drive_root(const std::filesystem::path& p) {
 }
 
 // Create a hardened Windows Job Object with KILL_ON_JOB_CLOSE and optional UI/process limits.
-HANDLE create_sandbox_job(bool sandboxed) {
+HANDLE create_sandbox_job(bool sandboxed, bool restrict_ui_handles = true) {
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     if (!job) return nullptr;
 
@@ -137,11 +137,12 @@ HANDLE create_sandbox_job(bool sandboxed) {
             JOB_OBJECT_UILIMIT_DESKTOP |
             JOB_OBJECT_UILIMIT_DISPLAYSETTINGS |
             JOB_OBJECT_UILIMIT_EXITWINDOWS |
-            JOB_OBJECT_UILIMIT_GLOBALATOMS |
-            JOB_OBJECT_UILIMIT_HANDLES |
             JOB_OBJECT_UILIMIT_READCLIPBOARD |
             JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS |
             JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+        if (restrict_ui_handles) {
+            ui.UIRestrictionsClass |= JOB_OBJECT_UILIMIT_GLOBALATOMS | JOB_OBJECT_UILIMIT_HANDLES;
+        }
         SetInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof(ui));
     }
     return job;
@@ -424,14 +425,13 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
     std::wstring cmdline = build_windows_cmdline(spec.command, spec.shell);
     std::wstring cwd_w = spec.cwd.wstring();
     const bool sandboxed = (spec.policy != SandboxPolicy::FullAccess);
-    HANDLE job = create_sandbox_job(sandboxed);
+    const bool skip_appcontainer = prefer_restricted_token || command_needs_msys_null_compat(spec.command);
+    HANDLE job = create_sandbox_job(sandboxed, !skip_appcontainer);
 
     auto cleanup_pipes = [&]() {
         if (write_pipe) { CloseHandle(write_pipe); write_pipe = nullptr; }
         if (nul_in) { CloseHandle(nul_in); nul_in = nullptr; }
     };
-
-    const bool skip_appcontainer = prefer_restricted_token || command_needs_msys_null_compat(spec.command);
 
     // Attempt 1: Real Windows AppContainer OS Sandbox (for ReadOnly, WorkspaceWrite, WorkspaceNetwork)
     if (sandboxed && !skip_appcontainer) {
@@ -598,6 +598,22 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
                     if (tg->GroupCount > 0) logon_sid = tg->Groups[0].Sid;
                 }
             }
+            if (!logon_sid) {
+                DWORD grp_len = 0;
+                GetTokenInformation(cur_tok, TokenGroups, nullptr, 0, &grp_len);
+                if (grp_len > 0) {
+                    logon_buf.resize(grp_len);
+                    if (GetTokenInformation(cur_tok, TokenGroups, logon_buf.data(), grp_len, &grp_len)) {
+                        auto* tg = reinterpret_cast<TOKEN_GROUPS*>(logon_buf.data());
+                        for (DWORD gi = 0; gi < tg->GroupCount; ++gi) {
+                            if ((tg->Groups[gi].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID) {
+                                logon_sid = tg->Groups[gi].Sid;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
 
             std::vector<BYTE> world_sid_buf(SECURITY_MAX_SID_SIZE);
             DWORD world_sz = SECURITY_MAX_SID_SIZE;
@@ -636,15 +652,37 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
 
             if (tok_ok && restricted_tok) {
                 std::vector<wchar_t> env_block = build_sanitized_win_env(spec.policy, sb_tmp, spec.preserve_github_env);
-                STARTUPINFOW si{};
-                si.cb = sizeof(si);
-                si.dwFlags = STARTF_USESTDHANDLES;
-                si.hStdOutput = write_pipe;
-                si.hStdError = write_pipe;
-                si.hStdInput = nul_in;
+
+                // Preserve console inheritance (do NOT pass CREATE_NO_WINDOW with CreateProcessAsUserW +
+                // restricted token, which can deadlock conhost/DLL init; hide via SW_HIDE instead!).
+                HANDLE rt_handles[2]{};
+                DWORD rt_hcount = 0;
+                rt_handles[rt_hcount++] = write_pipe;
+                if (nul_in) rt_handles[rt_hcount++] = nul_in;
+
+                SIZE_T rt_attr_bytes = 0;
+                InitializeProcThreadAttributeList(nullptr, 1, 0, &rt_attr_bytes);
+                std::vector<uint64_t> rt_attr_buf((rt_attr_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+                LPPROC_THREAD_ATTRIBUTE_LIST rt_attr_list =
+                    reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(rt_attr_buf.data());
+                bool has_rt_attr =
+                    InitializeProcThreadAttributeList(rt_attr_list, 1, 0, &rt_attr_bytes) &&
+                    UpdateProcThreadAttribute(rt_attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                              rt_handles, rt_hcount * sizeof(HANDLE), nullptr, nullptr);
+
+                STARTUPINFOEXW siex{};
+                siex.StartupInfo.cb = has_rt_attr ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW);
+                siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+                siex.StartupInfo.wShowWindow = SW_HIDE;
+                siex.StartupInfo.hStdOutput = write_pipe;
+                siex.StartupInfo.hStdError = write_pipe;
+                siex.StartupInfo.hStdInput = nul_in;
+                siex.lpAttributeList = has_rt_attr ? rt_attr_list : nullptr;
 
                 std::wstring cmd_copy = cmdline;
                 PROCESS_INFORMATION pi{};
+                DWORD cpau_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT |
+                                   (has_rt_attr ? EXTENDED_STARTUPINFO_PRESENT : 0);
                 BOOL created = CreateProcessAsUserW(
                     restricted_tok,
                     nullptr,
@@ -652,11 +690,12 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
                     nullptr,
                     nullptr,
                     TRUE,
-                    CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                    cpau_flags,
                     env_block.data(),
                     cwd_w.c_str(),
-                    &si,
+                    &siex.StartupInfo,
                     &pi);
+                if (has_rt_attr) DeleteProcThreadAttributeList(rt_attr_list);
                 DWORD err_code = created ? 0 : GetLastError();
                 CloseHandle(restricted_tok);
                 CloseHandle(cur_tok);

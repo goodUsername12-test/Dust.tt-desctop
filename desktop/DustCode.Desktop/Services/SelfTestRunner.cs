@@ -337,6 +337,8 @@ public static class SelfTestRunner
             Check(rRead.GetProperty("content").GetString()?.Contains("win_ok") == true, "local_read_file");
             var rCmd = bridge.CallSync(new { cmd = "local_run_command", command = "echo dustcode_win_cmd_ok" });
             Check(rCmd.GetProperty("ok").GetBoolean() && rCmd.GetProperty("output").GetString()?.Contains("dustcode_win_cmd_ok") == true, "local_run_command");
+            var rGit = bridge.CallSync(new { cmd = "local_run_command", command = "git --version" });
+            Check(rGit.GetProperty("ok").GetBoolean() && rGit.GetProperty("output").GetString()?.Contains("git version") == true, "Sandboxed git --version succeeds from WINDOWS_GUI desktop executable");
 
             // Streaming turn with modelSelection + interactive server approval
             bridge.CallSync(new { cmd = "set_session", agentSid = "dust", agentName = "Dust", modelProvider = "anthropic", modelId = "claude-sonnet-5-5", reasoningEffort = "high" });
