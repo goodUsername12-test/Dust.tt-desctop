@@ -102,5 +102,6 @@ if(MSVC)
         COMMAND ${PWSH_EXE} -NoProfile -ExecutionPolicy Bypass
             -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_desktop_selftest.ps1"
             -BinaryDir "${CMAKE_BINARY_DIR}"
+            -SourceDir "${CMAKE_CURRENT_SOURCE_DIR}"
     )
 endif()
