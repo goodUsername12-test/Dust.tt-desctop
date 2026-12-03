@@ -159,6 +159,34 @@ AppContainerCache& ac_cache() {
     return instance;
 }
 
+// Console-subsystem children spawned via CreateProcessAsUserW with a WRITE_RESTRICTED token
+// require an inheritable parent console; GUI-subsystem apps (WINDOWS_GUI) have GetConsoleWindow()==NULL.
+// Allocate one hidden console lazily while preserving redirected stdout/stderr handles (e.g. --self-test).
+void ensure_hidden_console_for_restricted_token() {
+    static std::mutex con_mutex;
+    std::lock_guard<std::mutex> lk(con_mutex);
+    if (GetConsoleWindow() != nullptr) return;
+
+    HANDLE saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE saved_err = GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE saved_in = GetStdHandle(STD_INPUT_HANDLE);
+
+    if (AllocConsole()) {
+        if (HWND cw = GetConsoleWindow()) {
+            ShowWindow(cw, SW_HIDE);
+        }
+        if (saved_out && saved_out != INVALID_HANDLE_VALUE) {
+            SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
+        }
+        if (saved_err && saved_err != INVALID_HANDLE_VALUE) {
+            SetStdHandle(STD_ERROR_HANDLE, saved_err);
+        }
+        if (saved_in && saved_in != INVALID_HANDLE_VALUE) {
+            SetStdHandle(STD_INPUT_HANDLE, saved_in);
+        }
+    }
+}
+
 bool command_needs_msys_null_compat(const std::string& command) {
     std::string lower = to_lower_ascii(command);
     size_t i = 0;
@@ -652,6 +680,8 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
 
             if (tok_ok && restricted_tok) {
                 std::vector<wchar_t> env_block = build_sanitized_win_env(spec.policy, sb_tmp, spec.preserve_github_env);
+
+                ensure_hidden_console_for_restricted_token();
 
                 // Preserve console inheritance (do NOT pass CREATE_NO_WINDOW with CreateProcessAsUserW +
                 // restricted token, which can deadlock conhost/DLL init; hide via SW_HIDE instead!).

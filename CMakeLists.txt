@@ -35,7 +35,7 @@ if(MSVC)
     target_compile_definitions(dustcode_core PRIVATE
         NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
     )
-    target_link_libraries(dustcode_core PUBLIC winhttp crypt32 advapi32 userenv)
+    target_link_libraries(dustcode_core PUBLIC winhttp crypt32 advapi32 userenv user32)
 else()
     target_compile_options(dustcode_core PRIVATE
         -Wall -Wextra -Wpedantic -Werror -Wshadow
@@ -43,7 +43,7 @@ else()
     find_package(Threads REQUIRED)
     target_link_libraries(dustcode_core PUBLIC Threads::Threads)
     if(WIN32)
-        target_link_libraries(dustcode_core PUBLIC winhttp crypt32 advapi32 userenv)
+        target_link_libraries(dustcode_core PUBLIC winhttp crypt32 advapi32 userenv user32)
     endif()
 endif()
 
