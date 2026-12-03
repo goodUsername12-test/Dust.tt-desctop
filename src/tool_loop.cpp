@@ -34,6 +34,14 @@ bool is_local_mcp_server_action(const DustStreamEvent& ev, const std::string& ou
     return false;
 }
 
+bool is_github_mcp_action(const DustStreamEvent& ev) {
+    std::string sname = to_lower_ascii_str(ev.action_server_name);
+    if (sname.find("github") != std::string::npos) return true;
+    std::string aname = to_lower_ascii_str(ev.action_name);
+    if (aname.rfind("github__", 0) == 0 || aname.rfind("github_", 0) == 0) return true;
+    return false;
+}
+
 }  // namespace
 
 std::vector<ParsedToolCall> extract_fallback_tool_calls(const std::string& text) {
@@ -217,7 +225,10 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
     // mid-conversation, the agent immediately receives the updated local workspace snapshot.
     std::string current_sig = tools_.workspace_root().string() + "|" +
                               filesystem_scope_to_string(tools_.filesystem_scope()) + "|" +
-                              approval_mode_to_string(tools_.approval_mode());
+                              sandbox_policy_to_string(tools_.sandbox_policy()) + "|" +
+                              approval_mode_to_string(tools_.approval_mode()) + "|" +
+                              std::to_string(tools_.custom_instructions().size()) + "|" +
+                              (tools_.auto_load_project_instructions() ? "1" : "0");
 
     std::string outgoing = user_message;
     if (native_mcp) {
@@ -350,7 +361,10 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                 // gate so the tool dispatches cleanly to our PC, where LocalToolExecutor enforces
                 // the user's exact coding mode (Read-Only / Suggest / Auto-Edit / Full-Auto) with
                 // a single clean diff approval card and zero double-prompts!
+                bool auto_github = is_github_mcp_action(ev) &&
+                                   tools_.github_automation().allows_github_action(ev.action_name);
                 if (is_local_mcp_server_action(ev, local_mcp_sid) ||
+                    auto_github ||
                     ev.action_stake == "never_ask" ||
                     tools_.approval_mode() == ApprovalMode::FullAuto) {
                     decision = "approved";
@@ -373,6 +387,8 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                     if (cb.on_status) {
                         if (is_local_mcp_server_action(ev, local_mcp_sid)) {
                             cb.on_status("Dispatching local tool: " + aname);
+                        } else if (auto_github) {
+                            cb.on_status("Auto-approved GitHub tool (optional automation): " + aname);
                         } else {
                             cb.on_status((decision == "rejected" ? "Rejected Dust tool: " : "Approved Dust tool: ") + aname);
                         }

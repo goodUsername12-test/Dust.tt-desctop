@@ -23,6 +23,42 @@ public abstract class ObservableObject : INotifyPropertyChanged
 }
 
 
+
+public sealed class SandboxPolicyOption
+{
+    public string Value { get; init; } = "workspace";
+    public string Label { get; init; } = "Workspace (No Net)";
+    public override string ToString() => Label;
+}
+
+public sealed class TodoPlanItem
+{
+    public string Id { get; init; } = "";
+    public string Content { get; init; } = "";
+    public string Status { get; init; } = "pending";
+    public string Badge => Status == "completed" ? "[DONE]" : (Status == "in_progress" ? "[WIP]" : "[TODO]");
+}
+
+public sealed class BackgroundJobItem
+{
+    public string JobId { get; init; } = "";
+    public string Command { get; init; } = "";
+    public string SandboxBackend { get; init; } = "";
+    public bool Running { get; init; }
+    public int ExitCode { get; init; }
+    public long TotalBytes { get; init; }
+    public string StatusLabel => Running ? "RUNNING" : $"EXIT {ExitCode}";
+    public string Summary => $"{JobId} [{StatusLabel}] ({SandboxBackend})  {Command}";
+}
+
+public sealed class ProjectInstructionItem
+{
+    public string Name { get; init; } = "";
+    public string Path { get; init; } = "";
+    public long Size { get; init; }
+    public string Label => $"{Name} ({Size} B)";
+}
+
 public sealed class AccessScopeOption
 {
     public string Value { get; init; } = "project";

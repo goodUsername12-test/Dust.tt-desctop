@@ -800,7 +800,7 @@ void test_oauth_models_spaces_and_native_bridge() {
     std::filesystem::create_directories(tmp_dir, ec);
     std::filesystem::path cfg_path = tmp_dir / "config.json";
 
-    CHECK(std::string(dc_version()) == "2.3.0");
+    CHECK(std::string(dc_version()) == "2.4.0");
     DcHandle* h = dc_create(cfg_path.string().c_str(), tmp_dir.string().c_str());
     CHECK(h != nullptr);
 
@@ -1129,7 +1129,7 @@ void test_v22_mcp_scopes_workdir_and_pods() {
 
     // 3. MCP tool definitions: 11 tools, zero `_meta.dust.stake = "never_ask"` (matching dust-cli!)
     Json defs = exec.mcp_tool_definitions_for_session();
-    CHECK(defs.is_array() && defs.size() == 11);
+    CHECK(defs.is_array() && defs.size() == 24);
     for (size_t i = 0; i < defs.size(); ++i) {
         const Json& t = defs.at_index(i);
         CHECK(!t.contains("_meta"));
@@ -1146,7 +1146,7 @@ void test_v22_mcp_scopes_workdir_and_pods() {
         CHECK(init_res.has_value());
         CHECK(init_res->get("id").as_int(-1) == 0);
         CHECK(init_res->get("result").get("protocolVersion").as_string_or("") == "2025-11-25");
-        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "2.3.0");
+        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "2.4.0");
         CHECK(init_res->get("result").get("instructions").as_string_or("").find("DustCode Desktop") != std::string::npos);
 
         Json notif = Json::parse(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").value();
@@ -1260,6 +1260,316 @@ void test_v22_mcp_scopes_workdir_and_pods() {
     std::filesystem::remove_all(base_tmp, ec);
 }
 
+
+void test_v24_os_sandbox_codex_tools_instructions_and_github() {
+    std::filesystem::path base_tmp = std::filesystem::temp_directory_path() / "dustcode_v24_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base_tmp, ec);
+    std::filesystem::path ws_dir = base_tmp / "workspace";
+    std::filesystem::path outside_dir = base_tmp / "outside";
+    std::filesystem::create_directories(ws_dir, ec);
+    std::filesystem::create_directories(outside_dir, ec);
+
+    // 1. Custom instructions + project instruction files (DUSTCODE.md, AGENTS.md, CLAUDE.md)
+    {
+        std::ofstream(ws_dir / "DUSTCODE.md") << "Always build with CMake Release.\n";
+        std::ofstream(ws_dir / "AGENTS.md") << "Run unit tests after every edit.\n";
+    }
+    LocalToolExecutor exec(ws_dir, ApprovalMode::FullAuto, false, 30,
+                           FilesystemScope::ProjectOnly, {}, SandboxPolicy::WorkspaceWrite);
+    exec.set_custom_instructions("Prefer C++20 and clear diffs.");
+    auto pfiles = exec.discover_project_instruction_files();
+    CHECK(pfiles.size() == 2);
+    std::string combined = exec.build_combined_instructions();
+    CHECK(combined.find("Prefer C++20 and clear diffs.") != std::string::npos);
+    CHECK(combined.find("Always build with CMake Release.") != std::string::npos);
+    CHECK(combined.find("Run unit tests after every edit.") != std::string::npos);
+    std::string mcp_inst = exec.build_mcp_server_instructions();
+    CHECK(mcp_inst.find("Always build with CMake Release.") != std::string::npos);
+    std::string live_ctx = exec.build_live_workspace_context("hi");
+    CHECK(live_ctx.find("Run unit tests after every edit.") != std::string::npos);
+
+    // 2. Codex apply_patch: atomic Add + Update + Move + Delete, plus atomic rollback on bad hunk
+    {
+        std::ofstream(ws_dir / "app.txt") << "alpha\nbeta\ngamma\n";
+        std::ofstream(ws_dir / "obsolete.txt") << "delete me\n";
+    }
+    {
+        Json pa = Json::object();
+        pa.set("patch",
+               "*** Begin Patch\n"
+               "*** Add File: created.txt\n"
+               "+hello patch\n"
+               "+second line\n"
+               "*** Update File: app.txt\n"
+               "*** Move to: moved/app_v2.txt\n"
+               "@@\n"
+               " alpha\n"
+               "-beta\n"
+               "+BETA_UPDATED\n"
+               " gamma\n"
+               "*** Delete File: obsolete.txt\n"
+               "*** End Patch\n");
+        ToolExecutionResult pr = exec.execute("apply_patch", pa);
+        CHECK(pr.ok);
+        CHECK(std::filesystem::exists(ws_dir / "created.txt"));
+        CHECK(!std::filesystem::exists(ws_dir / "app.txt"));
+        CHECK(std::filesystem::exists(ws_dir / "moved/app_v2.txt"));
+        CHECK(!std::filesystem::exists(ws_dir / "obsolete.txt"));
+
+        Json rargs = Json::object();
+        rargs.set("path", "moved/app_v2.txt");
+        ToolExecutionResult rr = exec.execute("read_file", rargs);
+        CHECK(rr.ok && rr.output.find("BETA_UPDATED") != std::string::npos);
+
+        // Atomic failure: second file fails to match -> first file MUST NOT be created!
+        Json bad_pa = Json::object();
+        bad_pa.set("patch",
+                   "*** Begin Patch\n"
+                   "*** Add File: should_not_exist.txt\n"
+                   "+nope\n"
+                   "*** Update File: moved/app_v2.txt\n"
+                   "@@\n"
+                   "-NONEXISTENT_LINE_XYZ\n"
+                   "+BOOM\n"
+                   "*** End Patch\n");
+        ToolExecutionResult bpr = exec.execute("apply_patch", bad_pa);
+        CHECK(!bpr.ok);
+        CHECK(!std::filesystem::exists(ws_dir / "should_not_exist.txt"));
+    }
+
+    // 3. get_file_info + SHA-256 verification (known SHA-256 of "abc")
+    CHECK(LocalToolExecutor::sha256_hex("abc") ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    {
+        Json fi = Json::object();
+        fi.set("path", "created.txt");
+        ToolExecutionResult fr = exec.execute("get_file_info", fi);
+        CHECK(fr.ok);
+        CHECK(fr.output.find("SHA-256:") != std::string::npos);
+        CHECK(fr.output.find("Lines: 2") != std::string::npos);
+    }
+
+    // 4. get_system_info
+    {
+        Json si = Json::object();
+        si.set("include_toolchains", true);
+        si.set("include_processes", true);
+        ToolExecutionResult sr = exec.execute("get_system_info", si);
+        CHECK(sr.ok);
+        CHECK(sr.output.find("CPU Logical Cores:") != std::string::npos);
+        CHECK(sr.output.find("OS Sandbox:") != std::string::npos);
+    }
+
+    // 5. todo_write & todo_read
+    {
+        int todo_cb_calls = 0;
+        exec.set_todo_callback([&](const std::vector<TodoItem>& list) {
+            if (list.size() == 2) ++todo_cb_calls;
+        });
+        Json tw = Json::parse(R"({"todos":[{"id":"1","content":"Build OS sandbox","status":"completed"},{"id":"2","content":"Run Windows CI","status":"in_progress"}]})").value();
+        ToolExecutionResult twr = exec.execute("todo_write", tw);
+        CHECK(twr.ok);
+        CHECK(todo_cb_calls == 1);
+        ToolExecutionResult trr = exec.execute("todo_read", Json::object());
+        CHECK(trr.ok && trr.output.find("[x] (1) Build OS sandbox") != std::string::npos);
+        CHECK(trr.output.find("[~] (2) Run Windows CI") != std::string::npos);
+    }
+
+    // 6. Structured Git tools (git_status, git_diff, git_commit, git_log)
+    {
+        // Initialize git repo inside ws_dir with local user config
+        Json init_cmd = Json::object();
+        init_cmd.set("command", "git init && git config user.name \"DustCode Test\" && git config user.email \"test@dustcode.local\"");
+        ToolExecutionResult ir = exec.execute("run_command", init_cmd);
+        CHECK(ir.ok);
+
+        ToolExecutionResult gs = exec.execute("git_status", Json::object());
+        CHECK(gs.ok && gs.output.find("created.txt") != std::string::npos);
+
+        Json gc = Json::object();
+        gc.set("message", "Initial v2.4 commit");
+        gc.set("all", true);
+        ToolExecutionResult gcr = exec.execute("git_commit", gc);
+        CHECK(gcr.ok);
+
+        ToolExecutionResult gl = exec.execute("git_log", Json::object());
+        CHECK(gl.ok && gl.output.find("Initial v2.4 commit") != std::string::npos);
+
+        // Modify file and verify git_diff
+        {
+            std::ofstream(ws_dir / "created.txt", std::ios::app) << "third line\n";
+        }
+        ToolExecutionResult gd = exec.execute("git_diff", Json::object());
+        CHECK(gd.ok && gd.output.find("+third line") != std::string::npos);
+    }
+
+    // 7. Background process manager (start -> poll -> stop)
+    {
+        Json start_a = Json::object();
+#ifdef _WIN32
+        start_a.set("command", "echo bg_hello_line && ping -n 10 127.0.0.1 > NUL");
+#else
+        start_a.set("command", "echo bg_hello_line && sleep 10");
+#endif
+        ToolExecutionResult sr = exec.execute("start_background_command", start_a);
+        CHECK(sr.ok && sr.output.find("job_id=bg_1") != std::string::npos);
+
+        bool saw_bg_out = false;
+        for (int i = 0; i < 40; ++i) {
+            Json poll_a = Json::object();
+            poll_a.set("job_id", "bg_1");
+            ToolExecutionResult pr = exec.execute("get_background_output", poll_a);
+            if (pr.ok && pr.output.find("bg_hello_line") != std::string::npos) {
+                saw_bg_out = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(saw_bg_out);
+
+        Json list_a = Json::object();
+        list_a.set("job_id", "list");
+        ToolExecutionResult lr = exec.execute("get_background_output", list_a);
+        CHECK(lr.ok && lr.output.find("bg_1") != std::string::npos);
+
+        Json stop_a = Json::object();
+        stop_a.set("job_id", "bg_1");
+        ToolExecutionResult str = exec.execute("stop_background_command", stop_a);
+        CHECK(str.ok);
+    }
+
+    // 8. Optional GitHub Automation config & granular permissions
+    {
+        GitHubAutomationConfig gh;
+        CHECK(!gh.allows_github_action("github__list_issues"));
+        CHECK(!gh.allows_github_action("github__create_issue"));
+
+        // github_cli is blocked by default when disabled
+        Json gha = Json::object();
+        gha.set("action", "auth_status");
+        ToolExecutionResult ghr = exec.execute("github_cli", gha);
+        CHECK(!ghr.ok && ghr.denied);
+
+        gh.enabled = true;
+        gh.auto_approve_read = true;
+        gh.auto_approve_issues = true;
+        gh.auto_approve_prs = false;
+        gh.auto_approve_workflows = false;
+        gh.allow_local_gh_cli = true;
+        CHECK(gh.allows_github_action("github__list_issues"));
+        CHECK(gh.allows_github_action("github__create_issue"));
+        CHECK(gh.allows_github_action("github__comment_on_issue"));
+        CHECK(!gh.allows_github_action("github__create_pull_request_review"));
+        CHECK(!gh.allows_github_action("pr_merge"));
+        CHECK(!gh.allows_github_action("workflow_run"));
+
+        gh.auto_approve_prs = true;
+        gh.auto_approve_workflows = true;
+        CHECK(gh.allows_github_action("github__create_pull_request_review"));
+        CHECK(gh.allows_github_action("workflow_run"));
+    }
+
+    // 9. OS Sandbox enforcement & env secret stripping
+    {
+        // Sensitive env vars must be stripped when sandboxed
+#ifdef _WIN32
+        _putenv_s("DUST_API_KEY", "sk-secret-must-not-leak");
+        SandboxCommandSpec env_spec;
+        env_spec.command = "echo KEY=%DUST_API_KEY% SB=%DUSTCODE_SANDBOX%";
+#else
+        ::setenv("DUST_API_KEY", "sk-secret-must-not-leak", 1);
+        SandboxCommandSpec env_spec;
+        env_spec.command = "echo KEY=$DUST_API_KEY SB=$DUSTCODE_SANDBOX";
+#endif
+        env_spec.cwd = ws_dir;
+        env_spec.policy = SandboxPolicy::WorkspaceWrite;
+        env_spec.workspace_root = ws_dir;
+        SandboxExecResult er = run_sandboxed_command(env_spec);
+        CHECK(er.ok);
+        CHECK(er.output.find("sk-secret-must-not-leak") == std::string::npos);
+        CHECK(er.output.find("SB=workspace") != std::string::npos);
+
+#ifdef _WIN32
+        // REAL WINDOWS KERNEL SANDBOX TEST (AppContainer / Restricted Token):
+        // 9a. WorkspaceWrite MUST allow writing inside ws_dir
+        std::filesystem::path inside_file = ws_dir / "sandbox_inside.txt";
+        SandboxCommandSpec in_spec;
+        in_spec.command = "echo inside_ok > \"" + inside_file.string() + "\"";
+        in_spec.cwd = ws_dir;
+        in_spec.policy = SandboxPolicy::WorkspaceWrite;
+        in_spec.workspace_root = ws_dir;
+        SandboxExecResult in_res = run_sandboxed_command(in_spec);
+        CHECK(in_res.ok && in_res.exit_code == 0);
+        CHECK(std::filesystem::exists(inside_file));
+
+        // 9b. When Windows AppContainer is active, writing OUTSIDE ws_dir MUST be blocked by Windows kernel!
+        if (in_res.backend == "windows-appcontainer") {
+            std::filesystem::path outside_file = outside_dir / "sandbox_escape.txt";
+            SandboxCommandSpec out_spec;
+            out_spec.command = "echo escaped > \"" + outside_file.string() + "\"";
+            out_spec.cwd = ws_dir;
+            out_spec.policy = SandboxPolicy::WorkspaceWrite;
+            out_spec.workspace_root = ws_dir;
+            SandboxExecResult out_res = run_sandboxed_command(out_spec);
+            CHECK(out_res.exit_code != 0);
+            CHECK(!std::filesystem::exists(outside_file));
+
+            // 9c. ReadOnly AppContainer MUST block writing EVEN INSIDE ws_dir!
+            std::filesystem::path ro_file = ws_dir / "sandbox_ro_fail.txt";
+            SandboxCommandSpec ro_spec;
+            ro_spec.command = "echo ro_fail > \"" + ro_file.string() + "\"";
+            ro_spec.cwd = ws_dir;
+            ro_spec.policy = SandboxPolicy::ReadOnly;
+            ro_spec.workspace_root = ws_dir;
+            SandboxExecResult ro_res = run_sandboxed_command(ro_spec);
+            CHECK(ro_res.exit_code != 0);
+            CHECK(!std::filesystem::exists(ro_file));
+        }
+#endif
+    }
+
+    // 10. Config + native_bridge persistence of sandbox_policy, custom_instructions, allowed_folders, github_automation
+    {
+        std::filesystem::path cfg_path = base_tmp / "v24_config.json";
+        DcHandle* h = dc_create(cfg_path.string().c_str(), ws_dir.string().c_str());
+        CHECK(h != nullptr);
+        auto call_b = [h](const Json& req) -> Json {
+            char* raw = dc_call_json(h, req.dump().c_str());
+            auto parsed = Json::parse(raw ? raw : "");
+            dc_free_string(raw);
+            return parsed.value_or(Json::object());
+        };
+
+        Json sp = call_b(Json::parse(R"({"cmd":"set_sandbox_policy","policy":"workspace-net"})").value());
+        CHECK(sp.get("ok").as_bool(false) && sp.get("sandboxPolicy").as_string_or("") == "workspace-net");
+
+        Json ci = call_b(Json::parse(R"({"cmd":"set_custom_instructions","instructions":"Always verify builds.","autoLoadProjectInstructions":true})").value());
+        CHECK(ci.get("ok").as_bool(false) && ci.get("projectInstructionFiles").size() == 2);
+
+        Json af_req = Json::object();
+        af_req.set("cmd", "set_allowed_folders");
+        Json af_arr = Json::array();
+        af_arr.push_back(outside_dir.string());
+        af_req.set("folders", std::move(af_arr));
+        Json af_res = call_b(af_req);
+        CHECK(af_res.get("ok").as_bool(false) && af_res.get("allowedFolders").size() == 1);
+
+        Json gh_res = call_b(Json::parse(R"({"cmd":"set_github_automation","enabled":true,"autoApproveRead":true,"autoApproveIssues":true,"autoApprovePrs":false,"autoApproveWorkflows":false,"allowLocalGhCli":true})").value());
+        CHECK(gh_res.get("ok").as_bool(false) && gh_res.get("githubAutomation").get("enabled").as_bool(false));
+
+        dc_destroy(h);
+
+        AppConfig loaded = load_config(cfg_path);
+        CHECK(loaded.sandbox_policy == SandboxPolicy::WorkspaceNetwork);
+        CHECK(loaded.custom_system_instructions == "Always verify builds.");
+        CHECK(loaded.allowed_folders.size() == 1);
+        CHECK(loaded.github_automation.enabled && loaded.github_automation.auto_approve_issues && !loaded.github_automation.auto_approve_prs);
+    }
+
+    std::filesystem::remove_all(base_tmp, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1277,6 +1587,8 @@ int main() {
     test_oauth_models_spaces_and_native_bridge();
     std::cout << "Running test_v22_mcp_scopes_workdir_and_pods...\n" << std::flush;
     test_v22_mcp_scopes_workdir_and_pods();
+    std::cout << "Running test_v24_os_sandbox_codex_tools_instructions_and_github...\n" << std::flush;
+    test_v24_os_sandbox_codex_tools_instructions_and_github();
 
     std::cout << "DustCode test summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

@@ -35,6 +35,19 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _mcpDiagnosticsSummary = "No MCP traffic yet.";
     private string _accessScopeLabel = "Project Folder";
     private AccessScopeOption? _selectedAccessScope;
+    private SandboxPolicyOption? _selectedSandboxPolicy;
+    private string _sandboxStatusText = "Windows AppContainer OS Sandbox";
+    private string _resolvedReasoningText = "Reasoning: Default";
+    private string _customSystemInstructions = "";
+    private bool _autoLoadProjectInstructions = true;
+    private bool _gitHubAutoEnabled;
+    private bool _gitHubAutoRead;
+    private bool _gitHubAutoIssues;
+    private bool _gitHubAutoPrs;
+    private bool _gitHubAutoWorkflows;
+    private bool _gitHubAllowLocalCli;
+    private string? _selectedAllowedFolder;
+    private BackgroundJobItem? _selectedBackgroundJob;
     private string _statusBarText = "Ready";
     private string _activeConversationId = "";
     private string _activeConversationTitle = "New conversation";
@@ -87,6 +100,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<PendingApprovalItem> PendingApprovals { get; } = new();
     public ObservableCollection<PendingQuestionItem> PendingQuestions { get; } = new();
     public ObservableCollection<PersonalAuthPromptItem> PendingPersonalAuths { get; } = new();
+    public ObservableCollection<string> AllowedFolders { get; } = new();
+    public ObservableCollection<ProjectInstructionItem> ProjectInstructionFiles { get; } = new();
+    public ObservableCollection<TodoPlanItem> PlanTodos { get; } = new();
+    public ObservableCollection<BackgroundJobItem> BackgroundJobs { get; } = new();
 
     public List<string> ApprovalModes { get; } = new() { "read-only", "suggest", "auto-edit", "full-auto" };
     public List<AccessScopeOption> AccessScopes { get; } = new()
@@ -94,6 +111,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         new AccessScopeOption { Value = "project", Label = "Project Folder" },
         new AccessScopeOption { Value = "drive", Label = "Whole Drive" },
         new AccessScopeOption { Value = "full_pc", Label = "Full PC (All Drives)" },
+    };
+    public List<SandboxPolicyOption> SandboxPolicies { get; } = new()
+    {
+        new SandboxPolicyOption { Value = "read-only", Label = "Read-Only (No Net)" },
+        new SandboxPolicyOption { Value = "workspace", Label = "Workspace (No Net)" },
+        new SandboxPolicyOption { Value = "workspace-net", Label = "Workspace + Net" },
+        new SandboxPolicyOption { Value = "full-access", Label = "Off (Full PC)" },
     };
 
     public bool IsAuthenticated { get => _isAuthenticated; set => SetProperty(ref _isAuthenticated, value); }
@@ -122,6 +146,31 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _selectedAccessScope, value) && !_suppressSelectionSideEffects && value != null)
             {
                 _ = SetFilesystemScopeAsync(value.Value);
+            }
+        }
+    }
+
+    public string SandboxStatusText { get => _sandboxStatusText; set => SetProperty(ref _sandboxStatusText, value); }
+    public string ResolvedReasoningText { get => _resolvedReasoningText; set => SetProperty(ref _resolvedReasoningText, value); }
+    public string CustomSystemInstructions { get => _customSystemInstructions; set => SetProperty(ref _customSystemInstructions, value); }
+    public bool AutoLoadProjectInstructions { get => _autoLoadProjectInstructions; set => SetProperty(ref _autoLoadProjectInstructions, value); }
+    public bool GitHubAutoEnabled { get => _gitHubAutoEnabled; set => SetProperty(ref _gitHubAutoEnabled, value); }
+    public bool GitHubAutoRead { get => _gitHubAutoRead; set => SetProperty(ref _gitHubAutoRead, value); }
+    public bool GitHubAutoIssues { get => _gitHubAutoIssues; set => SetProperty(ref _gitHubAutoIssues, value); }
+    public bool GitHubAutoPrs { get => _gitHubAutoPrs; set => SetProperty(ref _gitHubAutoPrs, value); }
+    public bool GitHubAutoWorkflows { get => _gitHubAutoWorkflows; set => SetProperty(ref _gitHubAutoWorkflows, value); }
+    public bool GitHubAllowLocalCli { get => _gitHubAllowLocalCli; set => SetProperty(ref _gitHubAllowLocalCli, value); }
+    public string? SelectedAllowedFolder { get => _selectedAllowedFolder; set => SetProperty(ref _selectedAllowedFolder, value); }
+    public BackgroundJobItem? SelectedBackgroundJob { get => _selectedBackgroundJob; set => SetProperty(ref _selectedBackgroundJob, value); }
+
+    public SandboxPolicyOption? SelectedSandboxPolicy
+    {
+        get => _selectedSandboxPolicy;
+        set
+        {
+            if (SetProperty(ref _selectedSandboxPolicy, value) && !_suppressSelectionSideEffects && value != null)
+            {
+                _ = SetSandboxPolicyAsync(value.Value);
             }
         }
     }
@@ -295,13 +344,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         Spaces.Add(new SpaceItem { SId = "", Name = "General (No Pod)", Kind = "none" });
         _selectedSpace = Spaces[0];
         _selectedAccessScope = AccessScopes[0];
+        _selectedSandboxPolicy = SandboxPolicies[1];
 
         _bridge.NativeEventReceived += OnNativeEvent;
     }
 
     public async Task InitializeAsync()
     {
-        AppendLog($"DustCode Desktop 2.3.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
+        AppendLog($"DustCode Desktop 2.4.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
         await RefreshFromConfigAsync();
         await RefreshProjectTreeAsync();
     }
@@ -333,6 +383,37 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             string scopeVal = GetStr(cfg, "filesystemScope", AllowOutsideWorkspace ? "full_pc" : "project");
             SelectedAccessScope = AccessScopes.FirstOrDefault(s => s.Value == scopeVal) ?? AccessScopes[0];
             AccessScopeLabel = GetStr(cfg, "accessScopeLabel", SelectedAccessScope.Label);
+            string sbPol = GetStr(cfg, "sandboxPolicy", AllowOutsideWorkspace ? "full-access" : "workspace");
+            SelectedSandboxPolicy = SandboxPolicies.FirstOrDefault(p => p.Value == sbPol) ?? SandboxPolicies[1];
+            SandboxStatusText = GetStr(cfg, "sandboxStatus", SelectedSandboxPolicy.Label);
+
+            AllowedFolders.Clear();
+            if (cfg.TryGetProperty("allowedFolders", out var afArr) && afArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var f in afArr.EnumerateArray())
+                {
+                    if (f.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(f.GetString()))
+                        AllowedFolders.Add(f.GetString()!);
+                }
+            }
+
+            CustomSystemInstructions = GetStr(cfg, "customSystemInstructions");
+            AutoLoadProjectInstructions = GetBool(cfg, "autoLoadProjectInstructions", true);
+            PopulateProjectInstructionFiles(cfg);
+
+            if (cfg.TryGetProperty("githubAutomation", out var ghObj) && ghObj.ValueKind == JsonValueKind.Object)
+            {
+                GitHubAutoEnabled = GetBool(ghObj, "enabled");
+                GitHubAutoRead = GetBool(ghObj, "autoApproveRead");
+                GitHubAutoIssues = GetBool(ghObj, "autoApproveIssues");
+                GitHubAutoPrs = GetBool(ghObj, "autoApprovePrs");
+                GitHubAutoWorkflows = GetBool(ghObj, "autoApproveWorkflows");
+                GitHubAllowLocalCli = GetBool(ghObj, "allowLocalGhCli");
+            }
+            if (cfg.TryGetProperty("todos", out var tArr) && tArr.ValueKind == JsonValueKind.Array)
+            {
+                PopulateTodos(tArr);
+            }
 
             string wsId = GetStr(cfg, "workspaceId");
             string wsName = GetStr(cfg, "workspaceName");
@@ -350,6 +431,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 string.Equals(m.ModelId, defModel, StringComparison.OrdinalIgnoreCase));
             SelectedModel = matchedModel ?? Models.FirstOrDefault();
             SelectedReasoningEffort = ReasoningEfforts.FirstOrDefault(e => e.Value == defEffort) ?? ReasoningEfforts.FirstOrDefault();
+            UpdateResolvedReasoningLabel();
         }
         finally
         {
@@ -556,8 +638,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             SId = "local_coding",
             Name = "DustCode Local Coding Tools",
             ServerType = IsMcpActive ? "client-mcp" : "local-bridge",
-            Description = "get_project_info, list_drives, list_dir, read_file, write_file, edit_file, move_file, delete_file, glob_files, grep_search, run_command",
-            ToolCount = 11,
+            Description = "24 Claude Code/Codex tools: files, apply_patch, OS-sandboxed run_command & background jobs, git_*, optional github_cli, system/toolchain info, todo plan",
+            ToolCount = 24,
         });
         if (GetBool(toolsRes, "ok") && toolsRes.TryGetProperty("tools", out var tArr))
         {
@@ -638,6 +720,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         string spaceId = (SelectedSpace != null && SelectedSpace.Kind == "project") ? SelectedSpace.SId : "";
+        string requestedEffort = SelectedReasoningEffort?.Value ?? "";
+        var resolved = DustModelCatalog.ResolveReasoningEffort(SelectedModel, SelectedAgent, requestedEffort, Models);
+        ResolvedReasoningText = resolved.DisplayLabel;
 
         await _bridge.CallAsync(new
         {
@@ -646,7 +731,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             agentName = SelectedAgent?.Name ?? "Dust",
             modelProvider = prov,
             modelId = mid,
-            reasoningEffort = SelectedReasoningEffort?.Value ?? "",
+            reasoningEffort = resolved.EffectiveValue,
             spaceId,
         });
     }
@@ -749,9 +834,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             modelBadge = $"{CustomModelProvider}/{CustomModelId}";
         }
-        if (!string.IsNullOrEmpty(SelectedReasoningEffort?.Value))
+        var resEff = DustModelCatalog.ResolveReasoningEffort(SelectedModel, SelectedAgent, SelectedReasoningEffort?.Value ?? "", Models);
+        ResolvedReasoningText = resEff.DisplayLabel;
+        if (!string.IsNullOrEmpty(resEff.EffectiveValue))
         {
-            modelBadge += $" ({SelectedReasoningEffort.Value})";
+            modelBadge += $" ({resEff.EffectiveValue})";
         }
 
         string displayUser = text;
@@ -856,10 +943,25 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 AddSystemNotice("Approval mode set to Full-Auto (autonomous Claude Code/Codex loop inside workspace).");
                 return true;
             case "/sandbox":
-                bool allowOutside = arg.Equals("off", StringComparison.OrdinalIgnoreCase);
-                await ToggleAllowOutsideAsync(allowOutside);
-                AddSystemNotice(allowOutside ? "Workspace sandbox OFF (paths outside project allowed)." : "Workspace sandbox ON (restricted to project root).");
+            {
+                string pol = string.IsNullOrWhiteSpace(arg) ? "workspace" : arg.Trim().ToLowerInvariant();
+                if (pol == "off") pol = "full-access";
+                else if (pol == "on") pol = "workspace";
+                await SetSandboxPolicyAsync(pol);
+                AddSystemNotice($"OS Sandbox set to: {SandboxStatusText}");
                 return true;
+            }
+            case "/bg":
+                await RefreshBackgroundJobsAsync();
+                AddSystemNotice($"Background jobs tracked: {BackgroundJobs.Count} (open Workbench -> Terminal to inspect or stop).");
+                return true;
+            case "/github":
+            {
+                bool enable = arg.Equals("on", StringComparison.OrdinalIgnoreCase) || arg.Equals("all", StringComparison.OrdinalIgnoreCase);
+                await SetAllGitHubAutomationAsync(enable);
+                AddSystemNotice(enable ? "Optional GitHub Automation ENABLED (all categories)." : "Optional GitHub Automation DISABLED.");
+                return true;
+            }
             case "/refresh":
                 await LoadWorkspaceDataAsync();
                 await RefreshProjectTreeAsync();
@@ -949,6 +1051,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             ProjectRoot = GetStr(r, "workdir", folderPath);
             await RefreshMcpDiagnosticsAsync();
+            await SaveCustomInstructionsAsync();
             SelectedFilePath = "";
             EditorContent = "";
             EditorDirty = false;
@@ -974,6 +1077,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             try
             {
                 SelectedAccessScope = AccessScopes.FirstOrDefault(s => s.Value == sc) ?? AccessScopes[0];
+                string spSync = GetStr(r, "sandboxPolicy", AllowOutsideWorkspace ? "full-access" : "workspace");
+                SelectedSandboxPolicy = SandboxPolicies.FirstOrDefault(p => p.Value == spSync) ?? SelectedSandboxPolicy;
+                string sbSt = GetStr(r, "sandboxStatus");
+                if (!string.IsNullOrEmpty(sbSt)) SandboxStatusText = sbSt;
             }
             finally
             {
@@ -1004,6 +1111,206 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         AppendLog($"Filesystem access scope updated: {AccessScopeLabel}");
         StatusBarText = $"Access scope: {AccessScopeLabel}";
+    }
+
+    private void UpdateResolvedReasoningLabel()
+    {
+        var r = DustModelCatalog.ResolveReasoningEffort(SelectedModel, SelectedAgent, SelectedReasoningEffort?.Value ?? "", Models);
+        ResolvedReasoningText = r.DisplayLabel;
+    }
+
+    private void PopulateProjectInstructionFiles(JsonElement el)
+    {
+        ProjectInstructionFiles.Clear();
+        if (el.TryGetProperty("projectInstructionFiles", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in arr.EnumerateArray())
+            {
+                ProjectInstructionFiles.Add(new ProjectInstructionItem
+                {
+                    Name = GetStr(item, "name"),
+                    Path = GetStr(item, "path"),
+                    Size = GetLong(item, "size"),
+                });
+            }
+        }
+    }
+
+    private void PopulateTodos(JsonElement arr)
+    {
+        PlanTodos.Clear();
+        foreach (var item in arr.EnumerateArray())
+        {
+            PlanTodos.Add(new TodoPlanItem
+            {
+                Id = GetStr(item, "id"),
+                Content = GetStr(item, "content"),
+                Status = GetStr(item, "status", "pending"),
+            });
+        }
+    }
+
+    public async Task SetSandboxPolicyAsync(string policy)
+    {
+        JsonElement r = await _bridge.CallAsync(new { cmd = "set_sandbox_policy", policy });
+        if (!GetBool(r, "ok"))
+        {
+            StatusBarText = "Sandbox update failed: " + GetStr(r, "error");
+            return;
+        }
+        string sp = GetStr(r, "sandboxPolicy", policy);
+        string sc = GetStr(r, "filesystemScope", "project");
+        SandboxStatusText = GetStr(r, "sandboxStatus", sp);
+        AllowOutsideWorkspace = GetBool(r, "allowOutsideWorkspace");
+        AccessScopeLabel = GetStr(r, "accessScopeLabel", sc);
+        _suppressSelectionSideEffects = true;
+        try
+        {
+            SelectedSandboxPolicy = SandboxPolicies.FirstOrDefault(p => p.Value == sp) ?? SandboxPolicies[1];
+            SelectedAccessScope = AccessScopes.FirstOrDefault(s => s.Value == sc) ?? AccessScopes[0];
+        }
+        finally
+        {
+            _suppressSelectionSideEffects = false;
+        }
+        AppendLog($"OS Sandbox policy set to '{sp}': {SandboxStatusText}");
+        StatusBarText = $"OS Sandbox: {SandboxStatusText}";
+    }
+
+    public async Task AddAllowedFolderAsync(string folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath)) return;
+        var list = AllowedFolders.ToList();
+        if (!list.Any(f => string.Equals(f, folderPath, StringComparison.OrdinalIgnoreCase)))
+        {
+            list.Add(folderPath);
+        }
+        await SyncAllowedFoldersAsync(list);
+    }
+
+    public async Task RemoveAllowedFolderAsync(string? folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath)) return;
+        var list = AllowedFolders.Where(f => !string.Equals(f, folderPath, StringComparison.OrdinalIgnoreCase)).ToList();
+        await SyncAllowedFoldersAsync(list);
+    }
+
+    private async Task SyncAllowedFoldersAsync(List<string> folders)
+    {
+        JsonElement r = await _bridge.CallAsync(new { cmd = "set_allowed_folders", folders });
+        if (!GetBool(r, "ok"))
+        {
+            StatusBarText = "Failed to update allowed folders: " + GetStr(r, "error");
+            return;
+        }
+        AllowedFolders.Clear();
+        if (r.TryGetProperty("allowedFolders", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var f in arr.EnumerateArray())
+            {
+                if (f.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(f.GetString()))
+                    AllowedFolders.Add(f.GetString()!);
+            }
+        }
+        AccessScopeLabel = GetStr(r, "accessScopeLabel", AccessScopeLabel);
+        AppendLog($"Allowed folders updated ({AllowedFolders.Count} extra folder(s)).");
+        StatusBarText = $"Access scope: {AccessScopeLabel}";
+    }
+
+    public async Task SaveCustomInstructionsAsync()
+    {
+        JsonElement r = await _bridge.CallAsync(new
+        {
+            cmd = "set_custom_instructions",
+            instructions = CustomSystemInstructions,
+            autoLoadProjectInstructions = AutoLoadProjectInstructions,
+        });
+        if (!GetBool(r, "ok"))
+        {
+            StatusBarText = "Failed to save instructions: " + GetStr(r, "error");
+            return;
+        }
+        PopulateProjectInstructionFiles(r);
+        AppendLog($"Saved global system instructions ({CustomSystemInstructions.Length} chars; {ProjectInstructionFiles.Count} project instruction file(s) active).");
+        StatusBarText = "System instructions saved.";
+    }
+
+    public async Task CreateOrOpenDustcodeMdAsync()
+    {
+        if (string.IsNullOrEmpty(ProjectRoot)) return;
+        string full = Path.Combine(ProjectRoot, "DUSTCODE.md");
+        if (!File.Exists(full))
+        {
+            string starter = "# Project Instructions for DustCode\n\n- Build command:\n- Test command:\n- Coding rules:\n";
+            await _bridge.CallAsync(new { cmd = "local_write_file", path = "DUSTCODE.md", content = starter });
+            await RefreshProjectTreeAsync();
+            await SaveCustomInstructionsAsync();
+        }
+        await OpenProjectFileAsync("DUSTCODE.md");
+    }
+
+    public async Task SaveGitHubAutomationAsync()
+    {
+        JsonElement r = await _bridge.CallAsync(new
+        {
+            cmd = "set_github_automation",
+            enabled = GitHubAutoEnabled,
+            autoApproveRead = GitHubAutoRead,
+            autoApproveIssues = GitHubAutoIssues,
+            autoApprovePrs = GitHubAutoPrs,
+            autoApproveWorkflows = GitHubAutoWorkflows,
+            allowLocalGhCli = GitHubAllowLocalCli,
+        });
+        if (GetBool(r, "ok"))
+        {
+            AppendLog($"GitHub Automation updated: enabled={GitHubAutoEnabled}, read={GitHubAutoRead}, issues={GitHubAutoIssues}, prs={GitHubAutoPrs}, workflows={GitHubAutoWorkflows}, local_gh={GitHubAllowLocalCli}");
+            StatusBarText = GitHubAutoEnabled ? "Optional GitHub Automation saved (ENABLED)." : "Optional GitHub Automation saved (DISABLED).";
+        }
+    }
+
+    public async Task SetAllGitHubAutomationAsync(bool enabled)
+    {
+        GitHubAutoEnabled = enabled;
+        GitHubAutoRead = enabled;
+        GitHubAutoIssues = enabled;
+        GitHubAutoPrs = enabled;
+        GitHubAutoWorkflows = enabled;
+        GitHubAllowLocalCli = enabled;
+        await SaveGitHubAutomationAsync();
+    }
+
+    public async Task ClearPlanTodosAsync()
+    {
+        await _bridge.CallAsync(new { cmd = "clear_plan_todos" });
+        PlanTodos.Clear();
+        StatusBarText = "Cleared active coding plan.";
+    }
+
+    public async Task RefreshBackgroundJobsAsync()
+    {
+        JsonElement r = await _bridge.CallAsync(new { cmd = "list_background_jobs" });
+        if (!GetBool(r, "ok") || !r.TryGetProperty("jobs", out var arr)) return;
+        BackgroundJobs.Clear();
+        foreach (var j in arr.EnumerateArray())
+        {
+            BackgroundJobs.Add(new BackgroundJobItem
+            {
+                JobId = GetStr(j, "jobId"),
+                Command = GetStr(j, "command"),
+                SandboxBackend = GetStr(j, "sandboxBackend"),
+                Running = GetBool(j, "running"),
+                ExitCode = (int)GetLong(j, "exitCode", -1),
+                TotalBytes = GetLong(j, "totalBytes"),
+            });
+        }
+    }
+
+    public async Task StopBackgroundJobAsync(BackgroundJobItem? job)
+    {
+        if (job == null) return;
+        JsonElement r = await _bridge.CallAsync(new { cmd = "stop_background_job", jobId = job.JobId });
+        StatusBarText = GetBool(r, "ok") ? $"Stopped {job.JobId}." : ("Stop failed: " + GetStr(r, "error"));
+        await RefreshBackgroundJobsAsync();
     }
 
     public async Task RefreshPodsAsync()
@@ -1128,8 +1435,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (state == "active" || toolsOk)
         {
             McpStatusText = callCnt > 0
-                ? $"Native MCP Active (11 tools, {callCnt} calls)"
-                : "Native MCP Active (11 local tools connected)";
+                ? $"Native MCP Active (24 tools, {callCnt} calls)"
+                : "Native MCP Active (24 local tools connected)";
         }
         else if (state == "listening" || sseOk)
         {
@@ -1652,6 +1959,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             case "log":
                 AppendLog(GetStr(ev, "text"));
+                break;
+
+            case "todo_updated":
+                if (ev.TryGetProperty("todos", out var tArr) && tArr.ValueKind == JsonValueKind.Array)
+                {
+                    PopulateTodos(tArr);
+                }
                 break;
 
             case "turn_finished":

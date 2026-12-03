@@ -47,7 +47,7 @@ public static class SelfTestRunner
         // 1. Verify bundled C++20 native DLL loads cleanly (even when dustcode.exe is copied alone to an empty folder!)
         string nativeVer = NativeBridge.GetVersion();
         Console.WriteLine($"Native C++20 Core version: {nativeVer}");
-        Check(nativeVer == "2.3.0", "Native C++20 core version == 2.3.0");
+        Check(nativeVer == "2.4.0", "Native C++20 core version == 2.4.0");
 
         // 2. Verify Dust model catalog completeness
         var models = DustModelCatalog.CreateDefaultModels();
@@ -59,6 +59,17 @@ public static class SelfTestRunner
         Check(models.Any(m => m.ProviderId == "mistral"), "ModelCatalog includes Mistral models");
         Check(models.Any(m => m.ProviderId == "xai"), "ModelCatalog includes xAI models");
         Check(models.Any(m => m.ProviderId == "fireworks"), "ModelCatalog includes Fireworks open-weight models");
+
+        // Verify smart Maximum reasoning resolver picks the highest level supported by each model
+        var mMax = models.First(m => m.ModelId == "claude-opus-5-5");
+        var mXHigh = models.First(m => m.ModelId == "gpt-5.5");
+        var mHigh = models.First(m => m.ModelId == "o3");
+        var mNoReason = models.First(m => m.ModelId == "gpt-4o");
+        Check(DustModelCatalog.ResolveReasoningEffort(mMax, null, "max_auto", models).EffectiveValue == "maximal", "Maximum resolves to maximal on maximal-capable model");
+        Check(DustModelCatalog.ResolveReasoningEffort(mXHigh, null, "max_auto", models).EffectiveValue == "xhigh", "Maximum resolves to xhigh on xhigh-max model");
+        Check(DustModelCatalog.ResolveReasoningEffort(mHigh, null, "max_auto", models).EffectiveValue == "high", "Maximum resolves to high on high-max model");
+        Check(DustModelCatalog.ResolveReasoningEffort(mNoReason, null, "max_auto", models).EffectiveValue == "", "Maximum resolves to model default on non-reasoning model");
+        Check(DustModelCatalog.ResolveReasoningEffort(mHigh, null, "maximal", models).EffectiveValue == "high", "Unsupported maximal clamps safely down to high on o3");
 
         // 3. Full C# -> C++ P/Invoke -> DPAPI + WorkOS OAuth + Dust v1 API + ModelSelection + SSE + ValidateAction + Local Tools
         string tmpDir = Path.Combine(Path.GetTempPath(), "dustcode_cs_selftest_" + Guid.NewGuid().ToString("N")[..8]);
@@ -380,7 +391,7 @@ public static class SelfTestRunner
             bool listOk = mcpListResult.Task.Wait(TimeSpan.FromSeconds(5));
             bool callOk = mcpCallResult.Task.Wait(TimeSpan.FromSeconds(5));
             Check(initOk && mcpInitResult.Task.Result.Contains("2025-03-26"), "Open-stream WinHTTP MCP initialize completed without 8KB blocking");
-            Check(listOk && mcpListResult.Task.Result.Contains("list_dir") && mcpListResult.Task.Result.Contains("read_file"), "Open-stream WinHTTP MCP tools/list delivered 11 local tools");
+            Check(listOk && mcpListResult.Task.Result.Contains("list_dir") && mcpListResult.Task.Result.Contains("apply_patch") && mcpListResult.Task.Result.Contains("git_status") && mcpListResult.Task.Result.Contains("todo_write") && mcpListResult.Task.Result.Contains("github_cli"), "Open-stream WinHTTP MCP tools/list delivered all 24 Claude Code/Codex local tools");
             Check(callOk && mcpCallResult.Task.Result.Contains("hello.txt"), "Open-stream WinHTTP MCP tools/call(list_dir) returned real local Windows file hello.txt");
 
             JsonElement rDiag = default;
@@ -398,6 +409,16 @@ public static class SelfTestRunner
             }
             Check(rDiag.GetProperty("ok").GetBoolean() && rDiag.GetProperty("state").GetString() == "active", "get_mcp_diagnostics reports active state after real handshake");
             Check(rDiag.GetProperty("toolsListed").GetBoolean() && rDiag.GetProperty("toolCallCount").GetInt32() >= 1, "get_mcp_diagnostics records toolsListed=true and toolCallCount>=1");
+            var rSb = bridge.CallSync(new { cmd = "set_sandbox_policy", policy = "workspace-net" });
+            Check(rSb.GetProperty("ok").GetBoolean() && rSb.GetProperty("sandboxPolicy").GetString() == "workspace-net", "set_sandbox_policy switches to workspace-net");
+            var rInst = bridge.CallSync(new { cmd = "set_custom_instructions", instructions = "Use C++20.", autoLoadProjectInstructions = true });
+            Check(rInst.GetProperty("ok").GetBoolean() && rInst.GetProperty("customSystemInstructions").GetString() == "Use C++20.", "set_custom_instructions persists global instructions");
+            var rGh = bridge.CallSync(new { cmd = "set_github_automation", enabled = true, autoApproveRead = true, autoApproveIssues = true, autoApprovePrs = false, autoApproveWorkflows = false, allowLocalGhCli = true });
+            Check(rGh.GetProperty("ok").GetBoolean() && rGh.GetProperty("githubAutomation").GetProperty("enabled").GetBoolean(), "set_github_automation persists optional GitHub settings");
+            var rBg = bridge.CallSync(new { cmd = "list_background_jobs" });
+            Check(rBg.GetProperty("ok").GetBoolean(), "list_background_jobs responds ok");
+            var rTodos = bridge.CallSync(new { cmd = "get_plan_todos" });
+            Check(rTodos.GetProperty("ok").GetBoolean(), "get_plan_todos responds ok");
 
             // 4. Verify WPF XAML resources, App, MainViewModel, MainWindow, and LoginDialog instantiate without any XAML/binding exceptions!
             try

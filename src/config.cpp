@@ -61,6 +61,14 @@ std::string to_lower_slashes(std::string s) {
     return s;
 }
 
+std::string to_lower_ascii(std::string_view s) {
+    std::string out(s);
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
 #ifdef _WIN32
 static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -98,6 +106,73 @@ std::vector<uint8_t> base64_decode(std::string_view s) {
 #endif
 
 }  // namespace
+
+Json GitHubAutomationConfig::to_json() const {
+    Json j = Json::object();
+    j.set("enabled", enabled);
+    j.set("autoApproveRead", auto_approve_read);
+    j.set("autoApproveIssues", auto_approve_issues);
+    j.set("autoApprovePrs", auto_approve_prs);
+    j.set("autoApproveWorkflows", auto_approve_workflows);
+    j.set("allowLocalGhCli", allow_local_gh_cli);
+    return j;
+}
+
+GitHubAutomationConfig GitHubAutomationConfig::from_json(const Json& j) {
+    GitHubAutomationConfig cfg;
+    if (!j.is_object()) return cfg;
+    cfg.enabled = j.get("enabled").as_bool(false);
+    cfg.auto_approve_read = j.get("autoApproveRead").as_bool(false);
+    cfg.auto_approve_issues = j.get("autoApproveIssues").as_bool(false);
+    cfg.auto_approve_prs = j.get("autoApprovePrs").as_bool(false);
+    cfg.auto_approve_workflows = j.get("autoApproveWorkflows").as_bool(false);
+    cfg.allow_local_gh_cli = j.get("allowLocalGhCli").as_bool(false);
+    return cfg;
+}
+
+bool GitHubAutomationConfig::allows_github_action(std::string_view tool_name) const {
+    if (!enabled) return false;
+    std::string lower = to_lower_ascii(tool_name);
+    // Strip server prefix like "github__"
+    size_t sep = lower.rfind("__");
+    if (sep != std::string::npos) {
+        lower = lower.substr(sep + 2);
+    }
+
+    // Read-only GitHub operations
+    if (lower.rfind("get_", 0) == 0 || lower.rfind("list_", 0) == 0 ||
+        lower.rfind("search_", 0) == 0 || lower == "auth_status" ||
+        lower == "repo_view" || lower == "repo_clone" ||
+        lower == "issue_list" || lower == "issue_view" ||
+        lower == "pr_list" || lower == "pr_view" ||
+        lower == "workflow_list" || lower == "release_list") {
+        return auto_approve_read;
+    }
+
+    // Pull requests & reviews & merges
+    if (lower.find("pull_request") != std::string::npos ||
+        lower.rfind("pr_", 0) == 0 || lower.find("review") != std::string::npos ||
+        lower.find("merge") != std::string::npos) {
+        return auto_approve_prs;
+    }
+
+    // Issues, comments, labels, projects
+    if (lower.find("issue") != std::string::npos ||
+        lower.find("project") != std::string::npos ||
+        lower.find("comment") != std::string::npos) {
+        return auto_approve_issues;
+    }
+
+    // Workflows, discussions, releases, pushes
+    if (lower.find("workflow") != std::string::npos ||
+        lower.find("discussion") != std::string::npos ||
+        lower.find("release") != std::string::npos ||
+        lower.find("action") != std::string::npos) {
+        return auto_approve_workflows;
+    }
+
+    return false;
+}
 
 std::string AppConfig::api_base_url() const {
     if (!custom_api_url.empty()) {
@@ -160,6 +235,24 @@ std::optional<FilesystemScope> filesystem_scope_from_string(std::string_view s) 
     return std::nullopt;
 }
 
+std::string sandbox_policy_to_string(SandboxPolicy p) {
+    switch (p) {
+        case SandboxPolicy::ReadOnly: return "read-only";
+        case SandboxPolicy::WorkspaceWrite: return "workspace";
+        case SandboxPolicy::WorkspaceNetwork: return "workspace-net";
+        case SandboxPolicy::FullAccess: return "full-access";
+    }
+    return "workspace";
+}
+
+std::optional<SandboxPolicy> sandbox_policy_from_string(std::string_view s) {
+    if (s == "read-only" || s == "read_only" || s == "readonly") return SandboxPolicy::ReadOnly;
+    if (s == "workspace" || s == "workspace-write" || s == "workspace_write") return SandboxPolicy::WorkspaceWrite;
+    if (s == "workspace-net" || s == "workspace_net" || s == "workspace-network") return SandboxPolicy::WorkspaceNetwork;
+    if (s == "full-access" || s == "full_access" || s == "danger-full-access" || s == "off") return SandboxPolicy::FullAccess;
+    return std::nullopt;
+}
+
 std::string auth_mode_to_string(AuthMode m) {
     return (m == AuthMode::OAuthToken) ? "oauth" : "api_key";
 }
@@ -173,7 +266,6 @@ bool is_unsuitable_default_workdir(const std::filesystem::path& p) {
     std::string norm = to_lower_slashes(p.lexically_normal().string());
     while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
 
-    // Reject Windows OS/system/browser installation/temp directories as accidental startup defaults
     static const char* const kBadSubstrings[] = {
         "/microsoft/edge",
         "/google/chrome",
@@ -377,12 +469,26 @@ AppConfig load_config(const std::filesystem::path& path) {
         cfg.filesystem_scope = FilesystemScope::FullPc;
     }
 
+    if (j.contains("sandbox_policy")) {
+        if (auto sp = sandbox_policy_from_string(j.get("sandbox_policy").as_string_or("workspace"))) {
+            cfg.sandbox_policy = *sp;
+        }
+    } else if (cfg.filesystem_scope == FilesystemScope::FullPc) {
+        cfg.sandbox_policy = SandboxPolicy::FullAccess;
+    }
+
     if (j.get("allowed_folders").is_array()) {
         for (const auto& item : j.get("allowed_folders").as_array()) {
             if (item.is_string() && !item.as_string().empty()) {
                 cfg.allowed_folders.push_back(item.as_string());
             }
         }
+    }
+
+    cfg.custom_system_instructions = j.get("custom_system_instructions").as_string_or("");
+    cfg.auto_load_project_instructions = j.get("auto_load_project_instructions").as_bool(true);
+    if (j.get("github_automation").is_object()) {
+        cfg.github_automation = GitHubAutomationConfig::from_json(j.get("github_automation"));
     }
     return cfg;
 }
@@ -419,6 +525,7 @@ bool save_config(const AppConfig& cfg, const std::filesystem::path& path, std::s
     if (!cfg.last_project_dir.empty()) j.set("last_project_dir", cfg.last_project_dir);
     j.set("approval_mode", approval_mode_to_string(cfg.approval_mode));
     j.set("filesystem_scope", filesystem_scope_to_string(cfg.filesystem_scope));
+    j.set("sandbox_policy", sandbox_policy_to_string(cfg.sandbox_policy));
     if (!cfg.allowed_folders.empty()) {
         Json af = Json::array();
         for (const auto& f : cfg.allowed_folders) {
@@ -426,6 +533,11 @@ bool save_config(const AppConfig& cfg, const std::filesystem::path& path, std::s
         }
         j.set("allowed_folders", std::move(af));
     }
+    if (!cfg.custom_system_instructions.empty()) {
+        j.set("custom_system_instructions", cfg.custom_system_instructions);
+    }
+    j.set("auto_load_project_instructions", cfg.auto_load_project_instructions);
+    j.set("github_automation", cfg.github_automation.to_json());
     j.set("max_tool_rounds", cfg.max_tool_rounds);
     j.set("command_timeout_sec", cfg.command_timeout_sec);
     j.set("allow_outside_workspace", cfg.allow_outside_workspace);

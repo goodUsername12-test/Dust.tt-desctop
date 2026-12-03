@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dustcode/json.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -17,8 +19,8 @@ enum class AuthMode {
 enum class ApprovalMode {
     ReadOnly,  // Plan mode: read/search only; block all mutations and shell commands
     Suggest,   // Auto-allow read-only tools; ask before writes, edits, moves, deletes, commands
-    AutoEdit,  // Auto-allow reads + file writes/edits/moves; ask before deletes and commands
-    FullAuto   // Auto-allow all local tools within the active filesystem access scope
+    AutoEdit,  // Auto-allow reads + file writes/edits/moves/patches; ask before deletes and commands
+    FullAuto   // Auto-allow all local tools within the active sandbox/filesystem scope
 };
 
 enum class FilesystemScope {
@@ -26,6 +28,26 @@ enum class FilesystemScope {
     AllowedFolders,  // Open project folder + user-approved additional folders
     WholeDrive,      // Entire drive containing the open project folder (e.g. C:\)
     FullPc           // All drives and folders on this computer
+};
+
+enum class SandboxPolicy {
+    ReadOnly,          // OS-enforced read-only workspace sandbox, no network
+    WorkspaceWrite,    // OS-enforced workspace read+write sandbox, no network (Codex safe default)
+    WorkspaceNetwork,  // OS-enforced workspace read+write sandbox + outbound network (git/compilers/packages)
+    FullAccess         // Unsandboxed user-level execution (Full PC, explicit opt-in)
+};
+
+struct GitHubAutomationConfig {
+    bool enabled = false;               // Master optional toggle (OFF by default)
+    bool auto_approve_read = false;     // Auto-approve read-only GitHub tools (list/get issues, PRs, discussions)
+    bool auto_approve_issues = false;   // Auto-approve creating/updating/commenting on issues & projects
+    bool auto_approve_prs = false;      // Auto-approve creating/reviewing/merging pull requests
+    bool auto_approve_workflows = false;// Auto-approve workflow runs, releases, and discussions
+    bool allow_local_gh_cli = false;    // Allow local structured github_cli (`gh`) tool execution
+
+    Json to_json() const;
+    static GitHubAutomationConfig from_json(const Json& j);
+    bool allows_github_action(std::string_view tool_name) const;
 };
 
 struct AppConfig {
@@ -42,7 +64,7 @@ struct AppConfig {
     std::string default_agent_name = "Dust";
     std::string default_model_provider;   // Empty = Agent default
     std::string default_model_id;         // Empty = Agent default
-    std::string default_reasoning_effort; // Empty = Default; else none/minimal/low/medium/high/xhigh/maximal
+    std::string default_reasoning_effort; // Empty = Default; "max_auto" = Highest supported; else none/minimal/low/medium/high/xhigh/maximal
     std::string username;
     std::string user_email;
     std::string user_full_name;
@@ -50,7 +72,11 @@ struct AppConfig {
     std::string last_project_dir;
     ApprovalMode approval_mode = ApprovalMode::Suggest;
     FilesystemScope filesystem_scope = FilesystemScope::ProjectOnly;
+    SandboxPolicy sandbox_policy = SandboxPolicy::WorkspaceWrite;
     std::vector<std::string> allowed_folders;
+    std::string custom_system_instructions;
+    bool auto_load_project_instructions = true;
+    GitHubAutomationConfig github_automation;
     int max_tool_rounds = 25;
     int command_timeout_sec = 60;
     bool allow_outside_workspace = false;
@@ -64,6 +90,8 @@ std::string approval_mode_to_string(ApprovalMode m);
 std::optional<ApprovalMode> approval_mode_from_string(std::string_view s);
 std::string filesystem_scope_to_string(FilesystemScope s);
 std::optional<FilesystemScope> filesystem_scope_from_string(std::string_view s);
+std::string sandbox_policy_to_string(SandboxPolicy p);
+std::optional<SandboxPolicy> sandbox_policy_from_string(std::string_view s);
 std::string auth_mode_to_string(AuthMode m);
 AuthMode auth_mode_from_string(std::string_view s);
 

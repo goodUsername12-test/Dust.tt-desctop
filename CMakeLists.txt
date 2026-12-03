@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(dustcode VERSION 2.3.0 LANGUAGES CXX)
+project(dustcode VERSION 2.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,6 +17,7 @@ set(DUSTCODE_CORE_SOURCES
     src/config.cpp
     src/oauth.cpp
     src/dust_api.cpp
+    src/os_sandbox.cpp
     src/local_tools.cpp
     src/mcp_bridge.cpp
     src/tool_loop.cpp
@@ -34,7 +35,7 @@ if(MSVC)
     target_compile_definitions(dustcode_core PRIVATE
         NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
     )
-    target_link_libraries(dustcode_core PUBLIC winhttp crypt32 advapi32)
+    target_link_libraries(dustcode_core PUBLIC winhttp crypt32 advapi32 userenv)
 else()
     target_compile_options(dustcode_core PRIVATE
         -Wall -Wextra -Wpedantic -Werror -Wshadow
@@ -42,7 +43,7 @@ else()
     find_package(Threads REQUIRED)
     target_link_libraries(dustcode_core PUBLIC Threads::Threads)
     if(WIN32)
-        target_link_libraries(dustcode_core PUBLIC winhttp crypt32 advapi32)
+        target_link_libraries(dustcode_core PUBLIC winhttp crypt32 advapi32 userenv)
     endif()
 endif()
 

@@ -110,8 +110,12 @@ struct DcHandle {
           cfg(std::move(initial_cfg)),
           api(cfg),
           tools(std::move(workdir), cfg.approval_mode, cfg.allow_outside_workspace,
-                cfg.command_timeout_sec, cfg.filesystem_scope, cfg.allowed_folders),
+                cfg.command_timeout_sec, cfg.filesystem_scope, cfg.allowed_folders, cfg.sandbox_policy),
           session(api, tools) {
+        tools.set_custom_instructions(cfg.custom_system_instructions);
+        tools.set_auto_load_project_instructions(cfg.auto_load_project_instructions);
+        tools.set_github_automation(cfg.github_automation);
+
         api.set_token_refresh_callback([this](const AppConfig& updated) {
             std::lock_guard<std::mutex> lock(state_mutex);
             cfg = updated;
@@ -120,6 +124,21 @@ struct DcHandle {
 
         tools.set_approval_callback([this](const ToolApprovalRequest& req) -> ApprovalDecision {
             return wait_local_approval(req);
+        });
+
+        tools.set_todo_callback([this](const std::vector<TodoItem>& items) {
+            Json ev = Json::object();
+            ev.set("event", "todo_updated");
+            Json arr = Json::array();
+            for (const auto& t : items) {
+                Json o = Json::object();
+                o.set("id", t.id);
+                o.set("content", t.content);
+                o.set("status", t.status);
+                arr.push_back(std::move(o));
+            }
+            ev.set("todos", std::move(arr));
+            emit_event(ev);
         });
     }
 
@@ -280,9 +299,32 @@ struct DcHandle {
         out.set("allowOutsideWorkspace", tools.allow_outside_workspace());
         out.set("filesystemScope", filesystem_scope_to_string(tools.filesystem_scope()));
         out.set("accessScopeLabel", tools.describe_access_scope());
+        out.set("sandboxPolicy", sandbox_policy_to_string(tools.sandbox_policy()));
+        out.set("sandboxStatus", tools.describe_sandbox_status());
         Json af = Json::array();
         for (const auto& f : tools.allowed_folders()) af.push_back(f);
         out.set("allowedFolders", std::move(af));
+        out.set("customSystemInstructions", tools.custom_instructions());
+        out.set("autoLoadProjectInstructions", tools.auto_load_project_instructions());
+        Json pfiles = Json::array();
+        for (const auto& pf : tools.discover_project_instruction_files()) {
+            Json fo = Json::object();
+            fo.set("name", pf.name);
+            fo.set("path", pf.path);
+            fo.set("size", static_cast<int64_t>(pf.content.size()));
+            pfiles.push_back(std::move(fo));
+        }
+        out.set("projectInstructionFiles", std::move(pfiles));
+        out.set("githubAutomation", tools.github_automation().to_json());
+        Json todos_arr = Json::array();
+        for (const auto& t : tools.todos()) {
+            Json to = Json::object();
+            to.set("id", t.id);
+            to.set("content", t.content);
+            to.set("status", t.status);
+            todos_arr.push_back(std::move(to));
+        }
+        out.set("todos", std::move(todos_arr));
         out.set("maxToolRounds", cfg.max_tool_rounds);
         out.set("commandTimeoutSec", cfg.command_timeout_sec);
         out.set("workdir", tools.workspace_root().string());
@@ -538,6 +580,7 @@ struct DcHandle {
             {
                 std::lock_guard<std::mutex> lock(state_mutex);
                 cfg.filesystem_scope = *sc;
+                cfg.sandbox_policy = tools.sandbox_policy();
                 cfg.allow_outside_workspace = tools.allow_outside_workspace();
                 cfg.allowed_folders = tools.allowed_folders();
                 save_config(cfg, config_path);
@@ -545,11 +588,156 @@ struct DcHandle {
             Json out = Json::object();
             out.set("ok", true);
             out.set("filesystemScope", filesystem_scope_to_string(tools.filesystem_scope()));
+            out.set("sandboxPolicy", sandbox_policy_to_string(tools.sandbox_policy()));
+            out.set("sandboxStatus", tools.describe_sandbox_status());
             out.set("allowOutsideWorkspace", tools.allow_outside_workspace());
             out.set("accessScopeLabel", tools.describe_access_scope());
             Json af = Json::array();
             for (const auto& f : tools.allowed_folders()) af.push_back(f);
             out.set("allowedFolders", std::move(af));
+            return out;
+        }
+
+        if (cmd == "set_sandbox_policy") {
+            auto sp = sandbox_policy_from_string(req.get("policy").as_string_or(""));
+            if (!sp) {
+                err.set("error", "Invalid sandbox policy (use read-only, workspace, workspace-net, or full-access)");
+                return err;
+            }
+            tools.set_sandbox_policy(*sp);
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.sandbox_policy = *sp;
+                cfg.filesystem_scope = tools.filesystem_scope();
+                cfg.allow_outside_workspace = tools.allow_outside_workspace();
+                save_config(cfg, config_path);
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("sandboxPolicy", sandbox_policy_to_string(tools.sandbox_policy()));
+            out.set("sandboxStatus", tools.describe_sandbox_status());
+            out.set("filesystemScope", filesystem_scope_to_string(tools.filesystem_scope()));
+            out.set("allowOutsideWorkspace", tools.allow_outside_workspace());
+            out.set("accessScopeLabel", tools.describe_access_scope());
+            return out;
+        }
+
+        if (cmd == "set_allowed_folders") {
+            std::vector<std::string> extras;
+            if (req.get("folders").is_array()) {
+                for (const auto& item : req.get("folders").as_array()) {
+                    if (item.is_string() && !item.as_string().empty()) extras.push_back(item.as_string());
+                }
+            }
+            tools.set_allowed_folders(extras);
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.allowed_folders = tools.allowed_folders();
+                cfg.filesystem_scope = tools.filesystem_scope();
+                save_config(cfg, config_path);
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            Json af = Json::array();
+            for (const auto& f : tools.allowed_folders()) af.push_back(f);
+            out.set("allowedFolders", std::move(af));
+            out.set("filesystemScope", filesystem_scope_to_string(tools.filesystem_scope()));
+            out.set("accessScopeLabel", tools.describe_access_scope());
+            return out;
+        }
+
+        if (cmd == "set_custom_instructions") {
+            if (req.contains("instructions") && req.get("instructions").is_string()) {
+                tools.set_custom_instructions(req.get("instructions").as_string());
+            }
+            if (req.contains("autoLoadProjectInstructions")) {
+                tools.set_auto_load_project_instructions(req.get("autoLoadProjectInstructions").as_bool(true));
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.custom_system_instructions = tools.custom_instructions();
+                cfg.auto_load_project_instructions = tools.auto_load_project_instructions();
+                save_config(cfg, config_path);
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("customSystemInstructions", tools.custom_instructions());
+            out.set("autoLoadProjectInstructions", tools.auto_load_project_instructions());
+            Json pfiles = Json::array();
+            for (const auto& pf : tools.discover_project_instruction_files()) {
+                Json fo = Json::object();
+                fo.set("name", pf.name);
+                fo.set("path", pf.path);
+                fo.set("size", static_cast<int64_t>(pf.content.size()));
+                pfiles.push_back(std::move(fo));
+            }
+            out.set("projectInstructionFiles", std::move(pfiles));
+            return out;
+        }
+
+        if (cmd == "set_github_automation") {
+            GitHubAutomationConfig gh = GitHubAutomationConfig::from_json(req);
+            tools.set_github_automation(gh);
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.github_automation = gh;
+                save_config(cfg, config_path);
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("githubAutomation", gh.to_json());
+            return out;
+        }
+
+        if (cmd == "get_plan_todos") {
+            Json out = Json::object();
+            out.set("ok", true);
+            Json arr = Json::array();
+            for (const auto& t : tools.todos()) {
+                Json to = Json::object();
+                to.set("id", t.id);
+                to.set("content", t.content);
+                to.set("status", t.status);
+                arr.push_back(std::move(to));
+            }
+            out.set("todos", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "clear_plan_todos") {
+            tools.clear_todos();
+            Json out = Json::object();
+            out.set("ok", true);
+            return out;
+        }
+
+        if (cmd == "list_background_jobs") {
+            Json out = Json::object();
+            out.set("ok", true);
+            Json arr = Json::array();
+            for (const auto& j : tools.list_background_jobs()) {
+                Json jo = Json::object();
+                jo.set("jobId", j.job_id);
+                jo.set("command", j.command);
+                jo.set("cwd", j.cwd);
+                jo.set("sandboxBackend", j.sandbox_backend);
+                jo.set("pid", j.pid);
+                jo.set("running", j.running);
+                jo.set("exitCode", j.exit_code);
+                jo.set("totalBytes", static_cast<int64_t>(j.total_output_bytes));
+                arr.push_back(std::move(jo));
+            }
+            out.set("jobs", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "stop_background_job") {
+            std::string jid = req.get("jobId").as_string_or("");
+            std::string serr;
+            bool ok = tools.stop_background_job(jid, serr);
+            Json out = Json::object();
+            out.set("ok", ok);
+            if (!ok) out.set("error", serr);
             return out;
         }
 
@@ -560,6 +748,8 @@ struct DcHandle {
             out.set("workdir", tools.workspace_root().string());
             out.set("filesystemScope", filesystem_scope_to_string(tools.filesystem_scope()));
             out.set("accessScopeLabel", tools.describe_access_scope());
+            out.set("sandboxPolicy", sandbox_policy_to_string(tools.sandbox_policy()));
+            out.set("sandboxStatus", tools.describe_sandbox_status());
             out.set("approvalMode", approval_mode_to_string(tools.approval_mode()));
             {
                 std::lock_guard<std::mutex> lock(state_mutex);
@@ -1487,7 +1677,8 @@ struct DcHandle {
             int timeout_sec = static_cast<int>(req.get("timeoutSec").as_int(60));
             LocalToolExecutor direct_exec(tools.workspace_root(), ApprovalMode::FullAuto,
                                           tools.allow_outside_workspace(), timeout_sec,
-                                          tools.filesystem_scope(), tools.allowed_folders());
+                                          tools.filesystem_scope(), tools.allowed_folders(),
+                                          tools.sandbox_policy());
             Json args = Json::object();
             args.set("command", command);
             args.set("cwd", cwd);
@@ -1517,7 +1708,7 @@ struct DcHandle {
 extern "C" {
 
 DUSTCODE_API const char* dc_version(void) {
-    return "2.3.0";
+    return "2.4.0";
 }
 
 DUSTCODE_API DcHandle* dc_create(const char* config_path_utf8, const char* workdir_utf8) {

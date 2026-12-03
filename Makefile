@@ -10,6 +10,7 @@ CORE_SRCS := \
 	src/config.cpp \
 	src/oauth.cpp \
 	src/dust_api.cpp \
+	src/os_sandbox.cpp \
 	src/local_tools.cpp \
 	src/mcp_bridge.cpp \
 	src/tool_loop.cpp \

@@ -332,6 +332,66 @@ public partial class MainWindow : Window
         _vm.StatusBarText = "MCP diagnostics copied to clipboard.";
     }
 
+
+    private async void BtnRefreshBgJobs_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RefreshBackgroundJobsAsync();
+    }
+
+    private async void BtnStopBgJob_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.StopBackgroundJobAsync(_vm.SelectedBackgroundJob);
+    }
+
+    private async void BtnClearPlan_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.ClearPlanTodosAsync();
+    }
+
+    private async void BtnAddAllowedFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog
+        {
+            Title = "Add Allowed Folder for OS Sandbox",
+            InitialDirectory = _vm.ProjectRoot,
+        };
+        if (dlg.ShowDialog(this) == true && !string.IsNullOrEmpty(dlg.FolderName))
+        {
+            await _vm.AddAllowedFolderAsync(dlg.FolderName);
+        }
+    }
+
+    private async void BtnRemoveAllowedFolder_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RemoveAllowedFolderAsync(_vm.SelectedAllowedFolder);
+    }
+
+    private async void BtnSaveInstructions_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.SaveCustomInstructionsAsync();
+    }
+
+    private async void BtnOpenDustcodeMd_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.CreateOrOpenDustcodeMdAsync();
+        WorkbenchTabs.SelectedIndex = 0;
+    }
+
+    private async void ChkGitHubAuto_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.SaveGitHubAutomationAsync();
+    }
+
+    private async void BtnGitHubEnableAll_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.SetAllGitHubAutomationAsync(true);
+    }
+
+    private async void BtnGitHubDisableAll_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.SetAllGitHubAutomationAsync(false);
+    }
+
     private void BtnCopyLogs_Click(object sender, RoutedEventArgs e)
     {
         if (!string.IsNullOrEmpty(_vm.LogsText))

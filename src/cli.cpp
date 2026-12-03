@@ -21,7 +21,7 @@
 namespace dustcode {
 namespace {
 
-constexpr const char* kVersion = "2.3.0";
+constexpr const char* kVersion = "2.4.0";
 
 std::atomic<bool> g_turn_cancel{false};
 std::atomic<bool> g_in_turn{false};

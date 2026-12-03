@@ -2,10 +2,12 @@
 
 #include "dustcode/config.hpp"
 #include "dustcode/json.hpp"
+#include "dustcode/os_sandbox.hpp"
 
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -37,18 +39,35 @@ struct ToolExecutionResult {
     bool had_previous_file = false;
 };
 
+struct TodoItem {
+    std::string id;
+    std::string content;
+    std::string status = "pending";  // "pending" | "in_progress" | "completed"
+};
+
+struct ProjectInstructionFile {
+    std::string name;
+    std::string path;
+    std::string content;
+};
+
 class LocalToolExecutor {
 public:
     using ApprovalCallback = std::function<ApprovalDecision(const ToolApprovalRequest&)>;
+    using TodoCallback = std::function<void(const std::vector<TodoItem>&)>;
 
     explicit LocalToolExecutor(std::filesystem::path workspace_root,
                                ApprovalMode approval_mode = ApprovalMode::Suggest,
                                bool allow_outside_workspace = false,
                                int default_timeout_sec = 60,
                                FilesystemScope scope = FilesystemScope::ProjectOnly,
-                               std::vector<std::string> allowed_folders = {});
+                               std::vector<std::string> allowed_folders = {},
+                               SandboxPolicy sandbox_policy = SandboxPolicy::WorkspaceWrite);
+    ~LocalToolExecutor();
 
     void set_approval_callback(ApprovalCallback cb);
+    void set_todo_callback(TodoCallback cb);
+
     void set_approval_mode(ApprovalMode mode);
     ApprovalMode approval_mode() const;
 
@@ -58,14 +77,34 @@ public:
     void set_filesystem_scope(FilesystemScope scope);
     FilesystemScope filesystem_scope() const;
 
+    void set_sandbox_policy(SandboxPolicy policy);
+    SandboxPolicy sandbox_policy() const;
+
     void set_allowed_folders(std::vector<std::string> folders);
     std::vector<std::string> allowed_folders() const;
+
+    void set_custom_instructions(std::string instructions);
+    std::string custom_instructions() const;
+    void set_auto_load_project_instructions(bool enabled);
+    bool auto_load_project_instructions() const;
+
+    void set_github_automation(GitHubAutomationConfig cfg);
+    GitHubAutomationConfig github_automation() const;
 
     void set_workspace_root(std::filesystem::path root);
     std::filesystem::path workspace_root() const;
 
+    std::vector<TodoItem> todos() const;
+    void clear_todos();
+
+    std::vector<BackgroundJobStatus> list_background_jobs() const;
+    bool stop_background_job(const std::string& job_id, std::string& error_out);
+
     std::string describe_access_scope() const;
+    std::string describe_sandbox_status() const;
     static std::vector<std::string> enumerate_system_drives();
+    std::vector<ProjectInstructionFile> discover_project_instruction_files() const;
+    std::string build_combined_instructions() const;
 
     Json list_project_tree(size_t max_entries = 600) const;
 
@@ -77,11 +116,12 @@ public:
     // MCP `tools/list` definitions (exact JSON Schema matching Dust Client-Side MCP).
     static Json mcp_tool_definitions();
     static Json mcp_tool_definitions_for_workspace(const std::string& workspace_root_str,
-                                                   FilesystemScope scope = FilesystemScope::ProjectOnly);
+                                                   FilesystemScope scope = FilesystemScope::ProjectOnly,
+                                                   SandboxPolicy sandbox = SandboxPolicy::WorkspaceWrite);
     Json mcp_tool_definitions_for_session() const;
     std::string build_mcp_server_instructions() const;
 
-    // Live factual local workspace snapshot (directory listing + referenced local files).
+    // Live factual local workspace snapshot (directory listing + project instructions + referenced local files).
     std::string build_live_workspace_context(const std::string& user_message = "") const;
 
     // Hybrid / fallback local-PC bridge prompt.
@@ -89,34 +129,60 @@ public:
 
     // Pure helpers (exposed for unit tests)
     static bool glob_match(std::string_view pattern, std::string_view text);
+    static std::string sha256_hex(std::string_view data);
     bool resolve_safe_path(std::string_view raw_path,
                            std::filesystem::path& out_path,
                            std::string& error_out) const;
 
 private:
     bool check_approval(const ToolApprovalRequest& req);
+    SandboxCommandSpec make_sandbox_spec(std::string command,
+                                         std::filesystem::path cwd,
+                                         std::string shell,
+                                         int timeout_sec,
+                                         bool preserve_github_env = false) const;
 
     ToolExecutionResult tool_read_file(const Json& args);
     ToolExecutionResult tool_write_file(const Json& args);
     ToolExecutionResult tool_edit_file(const Json& args);
+    ToolExecutionResult tool_apply_patch(const Json& args);
     ToolExecutionResult tool_move_file(const Json& args);
     ToolExecutionResult tool_delete_file(const Json& args);
+    ToolExecutionResult tool_get_file_info(const Json& args);
     ToolExecutionResult tool_list_dir(const Json& args);
     ToolExecutionResult tool_list_drives(const Json& args);
     ToolExecutionResult tool_glob_files(const Json& args);
     ToolExecutionResult tool_grep_search(const Json& args);
     ToolExecutionResult tool_run_command(const Json& args, std::atomic<bool>* cancel_flag);
+    ToolExecutionResult tool_start_background_command(const Json& args);
+    ToolExecutionResult tool_get_background_output(const Json& args);
+    ToolExecutionResult tool_stop_background_command(const Json& args);
+    ToolExecutionResult tool_git_status(const Json& args, std::atomic<bool>* cancel_flag);
+    ToolExecutionResult tool_git_diff(const Json& args, std::atomic<bool>* cancel_flag);
+    ToolExecutionResult tool_git_log(const Json& args, std::atomic<bool>* cancel_flag);
+    ToolExecutionResult tool_git_commit(const Json& args, std::atomic<bool>* cancel_flag);
+    ToolExecutionResult tool_github_cli(const Json& args, std::atomic<bool>* cancel_flag);
+    ToolExecutionResult tool_get_system_info(const Json& args, std::atomic<bool>* cancel_flag);
+    ToolExecutionResult tool_todo_write(const Json& args);
+    ToolExecutionResult tool_todo_read(const Json& args);
     ToolExecutionResult tool_get_project_info(const Json& args);
 
     std::filesystem::path workspace_root_;
     mutable std::mutex mutex_;
     ApprovalMode approval_mode_;
     FilesystemScope filesystem_scope_;
+    SandboxPolicy sandbox_policy_;
     bool allow_outside_workspace_;
     std::vector<std::filesystem::path> allowed_folders_;
+    std::string custom_instructions_;
+    bool auto_load_project_instructions_ = true;
+    GitHubAutomationConfig github_automation_;
     int default_timeout_sec_;
     ApprovalCallback approval_cb_;
+    TodoCallback todo_cb_;
     std::set<std::string> session_always_allowed_;
+    std::vector<TodoItem> todos_;
+    mutable std::unique_ptr<BackgroundProcessManager> bg_manager_;
 
     static constexpr size_t kMaxReadFileBytes = 2u * 1024u * 1024u;
     static constexpr size_t kMaxOutputChars = 64u * 1024u;

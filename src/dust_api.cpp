@@ -232,7 +232,7 @@ HttpRequest DustApiClient::make_request(const std::string& method, const std::st
     req.url = snap.api_base_url() + path;
     req.headers["Authorization"] = "Bearer " + snap.access_token;
     req.headers["Accept"] = "application/json";
-    req.headers["User-Agent"] = "DustCode Desktop/2.3.0";
+    req.headers["User-Agent"] = "DustCode Desktop/2.4.0";
     if (!body.empty()) {
         req.headers["Content-Type"] = "application/json";
         req.body = body;
