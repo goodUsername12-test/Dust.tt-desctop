@@ -42,6 +42,7 @@ struct HttpResponse {
     std::string body;
     std::string error;
     bool cancelled = false;
+    bool timed_out = false;
 
     bool ok() const noexcept { return error.empty() && !cancelled && status_code >= 200 && status_code < 300; }
 };
@@ -49,6 +50,7 @@ struct HttpResponse {
 class HttpClient {
 public:
     using ChunkCallback = std::function<bool(std::string_view chunk)>;
+    using StatusCallback = std::function<void(int status_code)>;
 
     HttpClient() = default;
 
@@ -57,7 +59,8 @@ public:
 
     // Streaming request (e.g. SSE). Calls `on_chunk` as data arrives.
     // Returns HTTP status code and any transport error; `body` is populated only on non-2xx errors.
-    HttpResponse stream(const HttpRequest& req, const ChunkCallback& on_chunk) const;
+    HttpResponse stream(const HttpRequest& req, const ChunkCallback& on_chunk,
+                        const StatusCallback& on_status = nullptr) const;
 
     static constexpr size_t kMaxResponseBytes = 32u * 1024u * 1024u;
 };

@@ -81,6 +81,9 @@ public:
     Json mcp_tool_definitions_for_session() const;
     std::string build_mcp_server_instructions() const;
 
+    // Live factual local workspace snapshot (directory listing + referenced local files).
+    std::string build_live_workspace_context(const std::string& user_message = "") const;
+
     // Hybrid / fallback local-PC bridge prompt.
     std::string build_fallback_tool_prompt(bool hybrid_with_mcp = false) const;
 

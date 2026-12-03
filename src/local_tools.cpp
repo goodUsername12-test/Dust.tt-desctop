@@ -1643,25 +1643,127 @@ std::string LocalToolExecutor::build_mcp_server_instructions() const {
     return oss.str();
 }
 
-std::string LocalToolExecutor::build_fallback_tool_prompt(bool hybrid_with_mcp) const {
+
+std::string LocalToolExecutor::build_live_workspace_context(const std::string& user_message) const {
+    std::filesystem::path root = workspace_root();
     std::ostringstream oss;
-    oss << "[DustCode Local PC Bridge Active]\n"
-        << "You are connected to the user's local computer via DustCode Desktop (Claude Code / Codex workflow).\n"
-        << "Open workspace root: " << workspace_root().string() << "\n"
+    oss << "[Local Workspace Snapshot captured by DustCode Desktop IDE on the user's PC]\n"
+        << "Active local folder: " << root.string() << "\n"
         << "Filesystem access scope: " << describe_access_scope() << "\n"
         << "Approval mode: " << approval_mode_to_string(approval_mode()) << "\n";
-    if (hybrid_with_mcp) {
-        oss << "IMPORTANT: Whenever the user asks about files, code, folders, drives, or commands on their PC, "
-            << "do NOT use Dust cloud files__list or say you cannot browse their PC. "
-            << "If native DustCode local MCP tools (list_dir, read_file, edit_file, run_command, etc.) appear in your tool declarations, call them directly. "
-            << "If they are NOT in your native tool declarations, invoke them immediately using this exact XML tag format:\n";
-    } else {
-        oss << "IMPORTANT: To inspect, search, edit, create, move, or delete files or run commands on the user's local PC "
-            << "(instead of Dust cloud files__list), emit one or more blocks using this exact XML tag format:\n";
+
+    auto drives = enumerate_system_drives();
+    if (!drives.empty()) {
+        oss << "Local drives: ";
+        for (size_t i = 0; i < drives.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << drives[i];
+        }
+        oss << "\n";
     }
-    oss << "<dustcode_tool>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</dustcode_tool>\n"
-        << "When emitting <dustcode_tool> tags, wait for DustCode Desktop to reply with <dustcode_tool_result> before claiming any action succeeded.\n"
-        << "Available local PC tools:\n"
+
+    std::error_code ec;
+    if (std::filesystem::exists(root / ".git" / "HEAD", ec)) {
+        std::ifstream head(root / ".git" / "HEAD");
+        std::string head_line;
+        if (head && std::getline(head, head_line)) {
+            oss << "Git HEAD: " << head_line << "\n";
+        }
+    }
+
+    // List real files and subdirectories in the active workspace root
+    if (std::filesystem::exists(root, ec) && std::filesystem::is_directory(root, ec)) {
+        struct SnapEntry {
+            std::string rel;
+            bool is_dir;
+            uintmax_t size;
+            std::filesystem::path full;
+        };
+        std::vector<SnapEntry> items;
+        std::filesystem::recursive_directory_iterator it(
+            root, std::filesystem::directory_options::skip_permission_denied, ec);
+        std::filesystem::recursive_directory_iterator end;
+        for (; !ec && it != end && items.size() < 120; it.increment(ec)) {
+            std::error_code e2;
+            std::string fname = it->path().filename().string();
+            bool is_d = it->is_directory(e2);
+            if (!fname.empty() && fname[0] == '.') {
+                if (is_d) it.disable_recursion_pending();
+                continue;
+            }
+            if (is_d && should_skip_dir_name(fname)) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (is_d && it.depth() >= 1) {
+                it.disable_recursion_pending();
+            }
+            auto rel = std::filesystem::relative(it->path(), root, e2);
+            if (e2) continue;
+            uintmax_t sz = is_d ? 0 : it->file_size(e2);
+            items.push_back({normalize_slashes(rel.string()), is_d, sz, it->path()});
+        }
+        std::sort(items.begin(), items.end(), [](const SnapEntry& a, const SnapEntry& b) {
+            if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
+            return a.rel < b.rel;
+        });
+
+        oss << "Files & folders in '" << root.string() << "' (" << items.size() << " entries shown):\n";
+        if (items.empty()) {
+            oss << "  (empty directory)\n";
+        } else {
+            for (const auto& item : items) {
+                if (item.is_dir) {
+                    oss << "  [dir]  " << item.rel << "/\n";
+                } else {
+                    oss << "  [file] " << item.rel << " (" << item.size << " B)\n";
+                }
+            }
+        }
+
+        // If the user's message mentions any file in the workspace by name or relative path, attach a preview!
+        if (!user_message.empty()) {
+            std::string msg_lower = to_lower_copy(user_message);
+            int attached_files = 0;
+            for (const auto& item : items) {
+                if (item.is_dir || item.size == 0 || item.size > 128u * 1024u) continue;
+                std::string rel_l = to_lower_copy(item.rel);
+                std::string fname_l = to_lower_copy(item.full.filename().string());
+                if (fname_l.size() < 3) continue;
+                if (msg_lower.find(rel_l) != std::string::npos || msg_lower.find(fname_l) != std::string::npos) {
+                    std::string fbytes, ferr;
+                    if (read_file_bytes(item.full, 16u * 1024u, fbytes, ferr) && !is_binary_buffer(fbytes)) {
+                        oss << "\n--- Local File Content: " << item.rel << " ---\n";
+                        std::istringstream fiss(fbytes);
+                        std::string fline;
+                        int lno = 0;
+                        while (std::getline(fiss, fline) && lno < 100) {
+                            ++lno;
+                            if (!fline.empty() && fline.back() == '\r') fline.pop_back();
+                            oss << lno << ": " << fline << "\n";
+                        }
+                        if (lno >= 100) oss << "... [truncated preview; use read_file for remaining lines]\n";
+                        if (++attached_files >= 3) break;
+                    }
+                }
+            }
+        }
+    }
+    oss << "[End Local Workspace Snapshot]\n\n";
+    return oss.str();
+}
+
+std::string LocalToolExecutor::build_fallback_tool_prompt(bool hybrid_with_mcp) const {
+    (void)hybrid_with_mcp;
+    std::ostringstream oss;
+    oss << "Note from user's DustCode Desktop IDE (local workspace: " << workspace_root().string()
+        << ", scope: " << describe_access_scope() << ", mode: " << approval_mode_to_string(approval_mode()) << "):\n"
+        << "My local IDE parses your reply on my PC and automatically executes any `<dustcode_tool>{...}</dustcode_tool>` JSON block you output, "
+        << "then sends you the output in the next message (`<dustcode_tool_result>...`). "
+        << "Whenever you need to read, search, create, edit, move, or delete a file or run a terminal command on my PC, "
+        << "output one or more blocks in this exact format (and wait for `<dustcode_tool_result>` before concluding):\n"
+        << "<dustcode_tool>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</dustcode_tool>\n"
+        << "Supported local IDE tool names:\n"
         << "- get_project_info()\n"
         << "- list_drives()\n"
         << "- list_dir(path?, recursive?, max_depth?, include_hidden?, max_entries?)\n"
@@ -1672,9 +1774,7 @@ std::string LocalToolExecutor::build_fallback_tool_prompt(bool hybrid_with_mcp) 
         << "- delete_file(path)\n"
         << "- glob_files(pattern, path?, max_results?)\n"
         << "- grep_search(pattern, path?, file_pattern?, case_insensitive?, max_results?)\n"
-        << "- run_command(command, cwd?, shell?, timeout_sec?)\n"
-        << "When finished with local actions, answer the user directly without emitting <dustcode_tool> tags.\n"
-        << "[End Local PC Bridge]\n\n";
+        << "- run_command(command, cwd?, shell?, timeout_sec?)\n\n";
     return oss.str();
 }
 

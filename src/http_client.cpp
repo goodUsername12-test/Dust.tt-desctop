@@ -104,7 +104,8 @@ std::string format_win32_error(DWORD code) {
     return "WinHTTP error code " + std::to_string(code);
 }
 
-HttpResponse winhttp_execute(const HttpRequest& req, const HttpClient::ChunkCallback* on_chunk) {
+HttpResponse winhttp_execute(const HttpRequest& req, const HttpClient::ChunkCallback* on_chunk,
+                             const HttpClient::StatusCallback* on_status) {
     HttpResponse resp;
     auto parsed = parse_url(req.url);
     if (!parsed) {
@@ -126,7 +127,7 @@ HttpResponse winhttp_execute(const HttpRequest& req, const HttpClient::ChunkCall
         return resp;
     }
 
-    int recv_timeout = on_chunk ? 0 : req.read_timeout_ms;
+    int recv_timeout = req.read_timeout_ms > 0 ? req.read_timeout_ms : 0;
     WinHttpSetTimeouts(session.get(), req.connect_timeout_ms, req.connect_timeout_ms, 30000, recv_timeout);
 
     std::wstring host_w = utf8_to_wide(parsed->host);
@@ -253,6 +254,10 @@ HttpResponse winhttp_execute(const HttpRequest& req, const HttpClient::ChunkCall
         }
     } joiner{cancel_mtx, cancel_cv, read_finished, cancel_watcher};
 
+    if (on_status != nullptr && *on_status && resp.status_code > 0) {
+        (*on_status)(resp.status_code);
+    }
+
     const bool stream_mode = (on_chunk != nullptr && resp.status_code >= 200 && resp.status_code < 300);
     std::vector<char> buf(8192);
     size_t total_buffered = 0;
@@ -271,31 +276,73 @@ HttpResponse winhttp_execute(const HttpRequest& req, const HttpClient::ChunkCall
             resp.cancelled = true;
             break;
         }
-        DWORD bytes_read = 0;
-        if (!WinHttpReadData(hreq, buf.data(), static_cast<DWORD>(buf.size()), &bytes_read)) {
+        // CRITICAL on Windows: in synchronous WinHTTP, calling WinHttpReadData directly with an
+        // 8192-byte buffer tries to fill all 8192 bytes before returning unless EOF is reached.
+        // Calling WinHttpQueryDataAvailable first unblocks as soon as >= 1 byte arrives on SSE
+        // streams (/mcp/requests and /events) and tells us the exact available byte count.
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hreq, &avail)) {
             DWORD err = GetLastError();
             if (is_cancelled(req.cancel_flag)) {
                 resp.cancelled = true;
+            } else if (err == ERROR_WINHTTP_TIMEOUT) {
+                resp.timed_out = true;
+                resp.error = "WinHTTP receive timeout";
             } else {
-                resp.error = "WinHttpReadData failed: " + format_win32_error(err);
+                resp.error = "WinHttpQueryDataAvailable failed: " + format_win32_error(err);
             }
             break;
         }
-        if (bytes_read == 0) {
+        if (avail == 0) {
             break;
         }
-        std::string_view chunk(buf.data(), bytes_read);
-        if (stream_mode) {
-            if (!(*on_chunk)(chunk)) {
+
+        DWORD remaining = avail;
+        bool stop_loop = false;
+        while (remaining > 0) {
+            if (is_cancelled(req.cancel_flag)) {
+                resp.cancelled = true;
+                stop_loop = true;
                 break;
             }
-        } else {
-            if (total_buffered + chunk.size() > HttpClient::kMaxResponseBytes) {
-                resp.error = "HTTP response exceeded maximum allowed size";
+            DWORD to_read = std::min<DWORD>(remaining, static_cast<DWORD>(buf.size()));
+            DWORD bytes_read = 0;
+            if (!WinHttpReadData(hreq, buf.data(), to_read, &bytes_read)) {
+                DWORD err = GetLastError();
+                if (is_cancelled(req.cancel_flag)) {
+                    resp.cancelled = true;
+                } else if (err == ERROR_WINHTTP_TIMEOUT) {
+                    resp.timed_out = true;
+                    resp.error = "WinHTTP receive timeout";
+                } else {
+                    resp.error = "WinHttpReadData failed: " + format_win32_error(err);
+                }
+                stop_loop = true;
                 break;
             }
-            resp.body.append(chunk);
-            total_buffered += chunk.size();
+            if (bytes_read == 0) {
+                stop_loop = true;
+                break;
+            }
+            remaining = (bytes_read <= remaining) ? (remaining - bytes_read) : 0;
+            std::string_view chunk(buf.data(), bytes_read);
+            if (stream_mode) {
+                if (!(*on_chunk)(chunk)) {
+                    stop_loop = true;
+                    break;
+                }
+            } else {
+                if (total_buffered + chunk.size() > HttpClient::kMaxResponseBytes) {
+                    resp.error = "HTTP response exceeded maximum allowed size";
+                    stop_loop = true;
+                    break;
+                }
+                resp.body.append(chunk);
+                total_buffered += chunk.size();
+            }
+        }
+        if (stop_loop) {
+            break;
         }
     }
 
@@ -353,7 +400,8 @@ bool write_all_fd(int fd, std::string_view data, std::atomic<bool>* cancel_flag,
 
 // Native POSIX HTTP/1.1 client for plain http:// (supports Content-Length, chunked TE, and live SSE streaming).
 HttpResponse posix_http_execute(const HttpRequest& req, const ParsedUrl& parsed,
-                                const HttpClient::ChunkCallback* on_chunk) {
+                                const HttpClient::ChunkCallback* on_chunk,
+                                const HttpClient::StatusCallback* on_status) {
     HttpResponse resp;
     if (is_cancelled(req.cancel_flag)) {
         resp.cancelled = true;
@@ -533,6 +581,10 @@ HttpResponse posix_http_execute(const HttpRequest& req, const ParsedUrl& parsed,
         }
     }
 
+    if (on_status != nullptr && *on_status && resp.status_code > 0) {
+        (*on_status)(resp.status_code);
+    }
+
     const bool stream_mode = (on_chunk != nullptr && resp.status_code >= 200 && resp.status_code < 300);
     bool is_chunked = false;
     if (auto it = resp.headers.find("transfer-encoding"); it != resp.headers.end()) {
@@ -650,7 +702,8 @@ HttpResponse posix_http_execute(const HttpRequest& req, const ParsedUrl& parsed,
         }
         if (pr == 0) {
             idle_ms += 150;
-            if (!stream_mode && req.read_timeout_ms > 0 && idle_ms >= req.read_timeout_ms) {
+            if (req.read_timeout_ms > 0 && idle_ms >= req.read_timeout_ms) {
+                resp.timed_out = true;
                 resp.error = "Timed out reading HTTP response body";
                 break;
             }
@@ -673,7 +726,8 @@ HttpResponse posix_http_execute(const HttpRequest& req, const ParsedUrl& parsed,
 }
 
 // Clean HTTPS transport on POSIX via direct execvp("curl", ...) with no shell invocation.
-HttpResponse posix_curl_https_execute(const HttpRequest& req, const HttpClient::ChunkCallback* on_chunk) {
+HttpResponse posix_curl_https_execute(const HttpRequest& req, const HttpClient::ChunkCallback* on_chunk,
+                                      const HttpClient::StatusCallback* on_status) {
     HttpResponse resp;
     if (is_cancelled(req.cancel_flag)) {
         resp.cancelled = true;
@@ -824,6 +878,9 @@ HttpResponse posix_curl_https_execute(const HttpRequest& req, const HttpClient::
                     continue;
                 }
                 headers_done = true;
+                if (on_status != nullptr && *on_status && resp.status_code > 0) {
+                    (*on_status)(resp.status_code);
+                }
                 stream_mode = (on_chunk != nullptr && resp.status_code >= 200 && resp.status_code < 300);
                 if (!header_accum.empty()) {
                     if (stream_mode) {
@@ -971,7 +1028,7 @@ std::string build_multipart_file_body(std::string_view field_name,
 
 HttpResponse HttpClient::request(const HttpRequest& req) const {
 #ifdef _WIN32
-    return winhttp_execute(req, nullptr);
+    return winhttp_execute(req, nullptr, nullptr);
 #else
     auto parsed = parse_url(req.url);
     if (!parsed) {
@@ -980,15 +1037,16 @@ HttpResponse HttpClient::request(const HttpRequest& req) const {
         return r;
     }
     if (parsed->is_https) {
-        return posix_curl_https_execute(req, nullptr);
+        return posix_curl_https_execute(req, nullptr, nullptr);
     }
-    return posix_http_execute(req, *parsed, nullptr);
+    return posix_http_execute(req, *parsed, nullptr, nullptr);
 #endif
 }
 
-HttpResponse HttpClient::stream(const HttpRequest& req, const ChunkCallback& on_chunk) const {
+HttpResponse HttpClient::stream(const HttpRequest& req, const ChunkCallback& on_chunk,
+                                const StatusCallback& on_status) const {
 #ifdef _WIN32
-    return winhttp_execute(req, &on_chunk);
+    return winhttp_execute(req, &on_chunk, &on_status);
 #else
     auto parsed = parse_url(req.url);
     if (!parsed) {
@@ -997,9 +1055,9 @@ HttpResponse HttpClient::stream(const HttpRequest& req, const ChunkCallback& on_
         return r;
     }
     if (parsed->is_https) {
-        return posix_curl_https_execute(req, &on_chunk);
+        return posix_curl_https_execute(req, &on_chunk, &on_status);
     }
-    return posix_http_execute(req, *parsed, &on_chunk);
+    return posix_http_execute(req, *parsed, &on_chunk, &on_status);
 #endif
 }
 

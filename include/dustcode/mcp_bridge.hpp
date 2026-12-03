@@ -4,6 +4,7 @@
 #include "dustcode/local_tools.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -53,6 +54,7 @@ public:
                std::string* error_out = nullptr);
 
     void stop();
+    bool ensure_ready_before_turn();
 
     bool is_running() const noexcept { return running_.load(std::memory_order_relaxed); }
     bool is_sse_connected() const noexcept { return sse_connected_.load(std::memory_order_relaxed); }
@@ -89,6 +91,8 @@ private:
     int last_sse_status_ = 0;
     int last_result_status_ = 0;
     std::vector<std::string> recent_events_;
+    std::chrono::steady_clock::time_point last_heartbeat_tp_{};
+    std::atomic<bool>* active_stream_cancel_ = nullptr;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_flag_{false};

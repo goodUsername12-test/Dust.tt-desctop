@@ -232,7 +232,7 @@ HttpRequest DustApiClient::make_request(const std::string& method, const std::st
     req.url = snap.api_base_url() + path;
     req.headers["Authorization"] = "Bearer " + snap.access_token;
     req.headers["Accept"] = "application/json";
-    req.headers["User-Agent"] = "DustCode Desktop/2.2.0";
+    req.headers["User-Agent"] = "DustCode Desktop/2.3.0";
     if (!body.empty()) {
         req.headers["Content-Type"] = "application/json";
         req.body = body;
@@ -813,6 +813,8 @@ DustApiResult DustApiClient::stream_sse_path(
         HttpRequest req = make_request("GET", path);
         req.headers["Accept"] = "text/event-stream";
         req.headers["Cache-Control"] = "no-cache";
+        req.headers["Accept-Encoding"] = "identity";
+        req.read_timeout_ms = 90000;
         req.cancel_flag = cancel_flag;
 
         bool consumer_stopped = false;
@@ -858,6 +860,10 @@ DustApiResult DustApiClient::stream_sse_path(
                 ++reconnects;
                 continue;
             }
+        }
+        if (resp.status_code >= 200 && resp.status_code < 300 && resp.timed_out) {
+            ++reconnects;
+            continue;
         }
         if (!resp.ok()) {
             res.error = extract_api_error(resp);
@@ -1081,6 +1087,44 @@ DustApiResult DustApiClient::list_spaces(std::vector<SpaceInfo>& out_spaces, boo
     if (!got_ok) {
         res.error = extract_api_error(last_resp);
         return res;
+    }
+
+    if (include_projects) {
+        bool has_project = false;
+        for (const auto& sp : out_spaces) {
+            if (sp.kind == "project") {
+                has_project = true;
+                break;
+            }
+        }
+        // Fallback 1: check /api/v1/w/{wId}/pods/export?format=json when available
+        if (!has_project) {
+            HttpResponse exp_resp = execute_with_auth_retry(
+                "GET", "/api/v1/w/" + url_encode(snap.workspace_id) + "/pods/export?format=json");
+            if (exp_resp.ok()) {
+                if (auto exp_json = Json::parse(exp_resp.body); exp_json && exp_json->is_object()) {
+                    const Json& pods_arr = exp_json->get("pods");
+                    if (pods_arr.is_array()) {
+                        for (const auto& pod : pods_arr.as_array()) {
+                            if (!pod.is_object()) continue;
+                            std::string st = pod.get("status").as_string_or("active");
+                            if (st == "archived" || st == "deleted") continue;
+                            SpaceInfo si;
+                            si.sid = pod.get("podId").as_string_or(pod.get("sId").as_string_or(""));
+                            si.name = pod.get("name").as_string_or(si.sid);
+                            si.kind = "project";
+                            si.is_restricted = (pod.get("access").as_string_or("restricted") == "restricted");
+                            if (si.sid.empty()) continue;
+                            bool dup = false;
+                            for (const auto& ex : out_spaces) {
+                                if (ex.sid == si.sid) { dup = true; break; }
+                            }
+                            if (!dup) out_spaces.push_back(std::move(si));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     res.ok = true;
@@ -1573,6 +1617,8 @@ DustApiResult DustApiClient::mcp_stream_requests(
     HttpRequest req = make_request("GET", path);
     req.headers["Accept"] = "text/event-stream";
     req.headers["Cache-Control"] = "no-cache";
+    req.headers["Accept-Encoding"] = "identity";
+    req.read_timeout_ms = 45000;  // Match DustMcpServerTransport eventSourceHeartbeat = 45000ms
     req.cancel_flag = cancel_flag;
 
     bool notified_connected = false;
@@ -1590,19 +1636,32 @@ DustApiResult DustApiClient::mcp_stream_requests(
         return on_request(eid, data);
     });
 
-    HttpResponse resp = http_.stream(req, [&](std::string_view chunk) -> bool {
-        if (!notified_connected) {
-            notified_connected = true;
-            if (on_connected) on_connected(200);
-        }
-        return parser.feed(chunk);
-    });
+    HttpResponse resp = http_.stream(
+        req,
+        [&](std::string_view chunk) -> bool {
+            if (!notified_connected) {
+                notified_connected = true;
+                if (on_connected) on_connected(200);
+            }
+            return parser.feed(chunk);
+        },
+        [&](int status_code) {
+            if (status_code >= 200 && status_code < 300 && !notified_connected) {
+                notified_connected = true;
+                if (on_connected) on_connected(status_code);
+            }
+        });
     parser.finish();
     res.status_code = resp.status_code;
-    res.ended_with_done = got_done;
+    bool idle_rollover = (resp.status_code >= 200 && resp.status_code < 300 && resp.timed_out);
+    res.ended_with_done = got_done || idle_rollover;
     if (resp.cancelled) {
         res.ok = false;
         res.error = "MCP stream cancelled";
+        return res;
+    }
+    if (idle_rollover) {
+        res.ok = true;
         return res;
     }
     if (resp.status_code == 401 && snap.auth_mode == AuthMode::OAuthToken && !snap.refresh_token.empty()) {

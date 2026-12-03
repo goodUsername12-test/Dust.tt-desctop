@@ -147,8 +147,15 @@ public partial class LoginDialog : Window
             return;
         }
 
+        string preferredWs = "";
+        if (me.TryGetProperty("user", out var uObj) && uObj.TryGetProperty("selectedWorkspace", out var selEl) &&
+            selEl.ValueKind == JsonValueKind.String)
+        {
+            preferredWs = selEl.GetString() ?? "";
+        }
+        int preferredIdx = _workspaces.FindIndex(w => w.SId == preferredWs);
         CmbWorkspaces.ItemsSource = _workspaces;
-        CmbWorkspaces.SelectedIndex = 0;
+        CmbWorkspaces.SelectedIndex = preferredIdx >= 0 ? preferredIdx : 0;
         PanelWorkspacePick.Visibility = Visibility.Visible;
         TxtOAuthPollStatus.Text = "Signed in! Pick a workspace below.";
         TxtStatus.Text = $"Found {_workspaces.Count} workspaces.";

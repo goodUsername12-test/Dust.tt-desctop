@@ -51,7 +51,7 @@ public static class Program
                 EnsureConsoleForCli();
                 string nativeVer = "unknown";
                 try { nativeVer = NativeBridge.GetVersion(); } catch { }
-                Console.WriteLine($"DustCode Desktop 2.2.0 (Native C++20 Core {nativeVer})");
+                Console.WriteLine($"DustCode Desktop 2.3.0 (Native C++20 Core {nativeVer})");
                 Console.Out.Flush();
                 return 0;
             }
@@ -59,7 +59,7 @@ public static class Program
             if (first is "--help" or "-h" or "help")
             {
                 EnsureConsoleForCli();
-                Console.WriteLine("DustCode Desktop 2.2.0 - Native C++20 & C# Coding Agent for Dust.tt");
+                Console.WriteLine("DustCode Desktop 2.3.0 - Native C++20 & C# Coding Agent for Dust.tt");
                 Console.WriteLine();
                 Console.WriteLine("Usage:");
                 Console.WriteLine("  dustcode.exe [project-folder]   Launch the DustCode Desktop UI");

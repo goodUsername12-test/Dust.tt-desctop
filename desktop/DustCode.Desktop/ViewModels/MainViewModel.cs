@@ -301,7 +301,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public async Task InitializeAsync()
     {
-        AppendLog($"DustCode Desktop 2.2.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
+        AppendLog($"DustCode Desktop 2.3.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
         await RefreshFromConfigAsync();
         await RefreshProjectTreeAsync();
     }
@@ -578,20 +578,35 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             AppendLog($"Discovered {WorkspaceTools.Count - 1} connected Dust workspace tool servers.");
         }
 
-        // Populate Recent Conversations
+        // Populate Recent Conversations (+ discover any Pod referenced by conversation.spaceId)
         JsonElement convsRes = convsTask.Result;
         if (GetBool(convsRes, "ok") && convsRes.TryGetProperty("conversations", out var cArr))
         {
             _allConversations.Clear();
             foreach (var c in cArr.EnumerateArray())
             {
+                string sid = GetStr(c, "sId");
+                string spaceId = GetStr(c, "spaceId");
                 _allConversations.Add(new ConversationItem
                 {
-                    SId = GetStr(c, "sId"),
+                    SId = sid,
                     Title = GetStr(c, "title", "Untitled conversation"),
-                    SpaceId = GetStr(c, "spaceId"),
+                    SpaceId = spaceId,
                     Updated = GetLong(c, "updated"),
                 });
+                if (!string.IsNullOrEmpty(spaceId) && spaceId.StartsWith("vlt_", StringComparison.Ordinal) &&
+                    Pods.All(p => p.SId != spaceId))
+                {
+                    var inferred = new SpaceItem { SId = spaceId, Name = $"Pod ({spaceId})", Kind = "project" };
+                    Pods.Add(inferred);
+                    if (Spaces.All(s => s.SId != spaceId)) Spaces.Add(inferred);
+                    if (_selectedPod == null)
+                    {
+                        _selectedPod = inferred;
+                        RaisePropertyChanged(nameof(SelectedPod));
+                    }
+                    PodStatusText = $"{Pods.Count} Pod(s) available in this workspace";
+                }
             }
             ApplyConversationFilter();
         }
@@ -1061,7 +1076,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         if (!IsAuthenticated) return;
         StatusBarText = "Reconnecting local MCP bridge...";
-        JsonElement mcp = await _bridge.CallAsync(new { cmd = "start_mcp_bridge" });
+        JsonElement mcp = await _bridge.CallAsync(new { cmd = "start_mcp_bridge", force = true });
         ApplyMcpStatusJson(mcp);
         AppendLog("Reconnected MCP: " + GetStr(mcp, "note"));
         await RefreshMcpDiagnosticsAsync();
@@ -1118,7 +1133,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         else if (state == "listening" || sseOk)
         {
-            McpStatusText = "MCP Listening + Hybrid Local Bridge Armed";
+            McpStatusText = "Native MCP Ready (SSE Connected, awaiting first turn)";
         }
         else if (state == "registered")
         {

@@ -86,6 +86,9 @@ struct DcHandle {
 
     std::mutex state_mutex;
     std::string mcp_note;
+    std::string active_mcp_workspace_id;
+    std::string active_mcp_token;
+    std::map<std::string, std::vector<SpaceInfo>> known_pods_by_workspace;
 
     // Async turn worker
     std::mutex worker_mutex;
@@ -314,7 +317,21 @@ struct DcHandle {
         emit_event(st);
     }
 
-    void start_mcp_bridge_internal() {
+    void start_mcp_bridge_internal(bool force_restart = false) {
+        std::string cur_ws;
+        std::string cur_tok;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex);
+            cur_ws = cfg.workspace_id;
+            cur_tok = cfg.access_token;
+            if (!force_restart && session.is_native_mcp_active() &&
+                !session.mcp_server_id().empty() &&
+                active_mcp_workspace_id == cur_ws &&
+                active_mcp_token == cur_tok) {
+                emit_mcp_status_event(session.mcp_diagnostics(), mcp_note);
+                return;
+            }
+        }
         std::string note;
         session.start_bridge(
             &note,
@@ -352,6 +369,8 @@ struct DcHandle {
         {
             std::lock_guard<std::mutex> lock(state_mutex);
             mcp_note = note;
+            active_mcp_workspace_id = cur_ws;
+            active_mcp_token = cur_tok;
         }
         emit_mcp_status_event(session.mcp_diagnostics(), note);
     }
@@ -435,6 +454,8 @@ struct DcHandle {
                 cfg.last_project_dir = tools.workspace_root().string();
                 api.update_config(cfg);
                 mcp_note = "Signed out";
+                active_mcp_workspace_id.clear();
+                active_mcp_token.clear();
             }
             Json ok = Json::object();
             ok.set("ok", true);
@@ -650,10 +671,26 @@ struct DcHandle {
                 if (!profile.username.empty()) cfg.username = profile.username;
                 if (!profile.email.empty()) cfg.user_email = profile.email;
                 if (!profile.full_name.empty()) cfg.user_full_name = profile.full_name;
-                if (cfg.workspace_id.empty()) {
+                bool ws_in_profile = false;
+                for (const auto& ws : profile.workspaces) {
+                    if (!cfg.workspace_id.empty() && ws.sid == cfg.workspace_id) {
+                        ws_in_profile = true;
+                        break;
+                    }
+                }
+                if (cfg.workspace_id.empty() || (!profile.workspaces.empty() && !ws_in_profile)) {
+                    bool matched_sel = false;
                     if (!profile.selected_workspace.empty()) {
-                        cfg.workspace_id = profile.selected_workspace;
-                    } else if (!profile.workspaces.empty()) {
+                        for (const auto& ws : profile.workspaces) {
+                            if (ws.sid == profile.selected_workspace) {
+                                cfg.workspace_id = ws.sid;
+                                cfg.workspace_name = ws.name;
+                                matched_sel = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched_sel && !profile.workspaces.empty()) {
                         cfg.workspace_id = profile.workspaces[0].sid;
                         cfg.workspace_name = profile.workspaces[0].name;
                     }
@@ -811,6 +848,33 @@ struct DcHandle {
             if (!r.ok) {
                 out.set("error", r.error);
                 return out;
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                std::string wsid = cfg.workspace_id;
+                if (!wsid.empty()) {
+                    auto& cached_pods = known_pods_by_workspace[wsid];
+                    for (const auto& s : spaces) {
+                        if (s.kind != "project") continue;
+                        bool exists = false;
+                        for (auto& cp : cached_pods) {
+                            if (cp.sid == s.sid) {
+                                cp = s;
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists) cached_pods.push_back(s);
+                    }
+                    // Preserve known workspace Pods across refreshes in the same workspace
+                    for (const auto& cp : cached_pods) {
+                        bool present = false;
+                        for (const auto& s : spaces) {
+                            if (s.sid == cp.sid) { present = true; break; }
+                        }
+                        if (!present) spaces.push_back(cp);
+                    }
+                }
             }
             Json arr = Json::array();
             for (const auto& s : spaces) {
@@ -1046,7 +1110,8 @@ struct DcHandle {
         }
 
         if (cmd == "start_mcp_bridge") {
-            start_mcp_bridge_internal();
+            bool force_restart = req.get("force").as_bool(false);
+            start_mcp_bridge_internal(force_restart);
             McpDiagnostics diag = session.mcp_diagnostics();
             Json out = Json::object();
             out.set("ok", true);
@@ -1452,7 +1517,7 @@ struct DcHandle {
 extern "C" {
 
 DUSTCODE_API const char* dc_version(void) {
-    return "2.2.0";
+    return "2.3.0";
 }
 
 DUSTCODE_API DcHandle* dc_create(const char* config_path_utf8, const char* workdir_utf8) {

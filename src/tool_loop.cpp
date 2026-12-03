@@ -24,7 +24,11 @@ bool is_local_mcp_server_action(const DustStreamEvent& ev, const std::string& ou
         return true;
     }
     std::string sname = to_lower_ascii_str(ev.action_server_name);
-    if (sname.find("dustcode") != std::string::npos) {
+    if (sname.find("dustcode") != std::string::npos || sname.find("fs-cli") != std::string::npos) {
+        return true;
+    }
+    std::string aname = to_lower_ascii_str(ev.action_name);
+    if (aname.find("dustcode_desktop__") == 0) {
         return true;
     }
     return false;
@@ -199,8 +203,10 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                                    std::atomic<bool>* cancel_flag,
                                    const std::vector<UploadedFileInfo>& attachments) {
     TurnResult result;
+    if (is_native_mcp_active()) {
+        mcp_bridge_->ensure_ready_before_turn();
+    }
     const bool native_mcp = is_native_mcp_active();
-    const bool mcp_tools_confirmed = native_mcp && mcp_bridge_->has_served_tools_list();
     std::string local_mcp_sid = native_mcp ? mcp_bridge_->server_id() : "";
     std::vector<std::string> mcp_ids;
     if (!local_mcp_sid.empty()) {
@@ -208,22 +214,32 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
     }
 
     // Build a workspace+scope signature so if the user switches folder or access scope
-    // mid-conversation, the agent is immediately notified of the new local PC environment.
+    // mid-conversation, the agent immediately receives the updated local workspace snapshot.
     std::string current_sig = tools_.workspace_root().string() + "|" +
                               filesystem_scope_to_string(tools_.filesystem_scope()) + "|" +
                               approval_mode_to_string(tools_.approval_mode());
 
     std::string outgoing = user_message;
-    // Keep hybrid local-PC instructions armed whenever native MCP has NOT yet confirmed
-    // `tools/list` on this session, OR whenever the user changed project folder / access scope.
-    if (!mcp_tools_confirmed && (!fallback_preamble_sent_ || last_preamble_signature_ != current_sig)) {
-        outgoing = tools_.build_fallback_tool_prompt(native_mcp) + "User request:\n" + user_message;
-        fallback_preamble_sent_ = true;
-        last_preamble_signature_ = current_sig;
-    } else if (mcp_tools_confirmed && !last_preamble_signature_.empty() && last_preamble_signature_ != current_sig) {
-        outgoing = "[DustCode Local PC Context Updated: workspace=" + tools_.workspace_root().string() +
-                   ", scope=" + tools_.describe_access_scope() + "]\n\n" + user_message;
-        last_preamble_signature_ = current_sig;
+    if (native_mcp) {
+        // In OAuth Native Client-Side MCP mode, do NOT inject `<dustcode_tool>` XML directives,
+        // which can trigger cloud models to refuse external tags. Instead, attach the real live
+        // local workspace snapshot (directory listing + any referenced files) while Dust's
+        // Client-Side MCP provides the 11 native tools directly in the model's tool declarations.
+        if (!fallback_preamble_sent_ || last_preamble_signature_ != current_sig) {
+            outgoing = tools_.build_live_workspace_context(user_message) + "User request:\n" + user_message;
+            fallback_preamble_sent_ = true;
+            last_preamble_signature_ = current_sig;
+        }
+    } else {
+        // In API-Key mode (where Dust does not support clientSideMCPServerIds), attach both the
+        // IDE JSON tool bridge and the live local workspace snapshot.
+        if (!fallback_preamble_sent_ || last_preamble_signature_ != current_sig) {
+            outgoing = tools_.build_fallback_tool_prompt(false) +
+                       tools_.build_live_workspace_context(user_message) +
+                       "User request:\n" + user_message;
+            fallback_preamble_sent_ = true;
+            last_preamble_signature_ = current_sig;
+        }
     }
 
     const int max_rounds = api_.config().max_tool_rounds;

@@ -800,7 +800,7 @@ void test_oauth_models_spaces_and_native_bridge() {
     std::filesystem::create_directories(tmp_dir, ec);
     std::filesystem::path cfg_path = tmp_dir / "config.json";
 
-    CHECK(std::string(dc_version()) == "2.2.0");
+    CHECK(std::string(dc_version()) == "2.3.0");
     DcHandle* h = dc_create(cfg_path.string().c_str(), tmp_dir.string().c_str());
     CHECK(h != nullptr);
 
@@ -1146,7 +1146,7 @@ void test_v22_mcp_scopes_workdir_and_pods() {
         CHECK(init_res.has_value());
         CHECK(init_res->get("id").as_int(-1) == 0);
         CHECK(init_res->get("result").get("protocolVersion").as_string_or("") == "2025-11-25");
-        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "2.2.0");
+        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "2.3.0");
         CHECK(init_res->get("result").get("instructions").as_string_or("").find("DustCode Desktop") != std::string::npos);
 
         Json notif = Json::parse(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").value();
@@ -1228,6 +1228,26 @@ void test_v22_mcp_scopes_workdir_and_pods() {
         CHECK(diag.get("lastSseStatus").as_int(0) == 200);
         CHECK(diag.get("lastResultStatus").as_int(0) == 200);
         CHECK(diag.get("recentEvents").size() >= 3);
+
+        // Verify start_mcp_bridge is idempotent (does not duplicate /mcp/register!)
+        int reg_before = server.mcp_register_calls.load();
+        Json r_mcp_idem = call_b(Json::parse(R"({"cmd":"start_mcp_bridge"})").value());
+        CHECK(r_mcp_idem.get("ok").as_bool(false));
+        CHECK(server.mcp_register_calls.load() == reg_before);
+
+        // Verify force=true DOES re-register when user explicitly clicks Reconnect MCP
+        Json r_mcp_force = call_b(Json::parse(R"({"cmd":"start_mcp_bridge","force":true})").value());
+        CHECK(r_mcp_force.get("ok").as_bool(false));
+        CHECK(server.mcp_register_calls.load() == reg_before + 1);
+
+        // Verify live workspace snapshot lists real project files and auto-reads referenced files
+        {
+            std::ofstream(proj_dir / "game_config.ini") << "[Graphics]\nResolution=3840x2160\n";
+        }
+        std::string snap = exec.build_live_workspace_context("Please inspect game_config.ini in my project");
+        CHECK(snap.find("game_config.ini") != std::string::npos);
+        CHECK(snap.find("Resolution=3840x2160") != std::string::npos);
+        CHECK(snap.find("<dustcode_tool>") == std::string::npos);
     }
 
     dc_destroy(h);

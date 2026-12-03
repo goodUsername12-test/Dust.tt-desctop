@@ -150,6 +150,7 @@ bool McpBridge::start(const std::string& server_name, int heartbeat_interval_sec
         tool_call_count_ = 0;
         last_sse_status_ = 0;
         last_result_status_ = 0;
+        last_heartbeat_tp_ = std::chrono::steady_clock::now();
     }
     sse_connected_.store(false);
     handshake_completed_.store(false);
@@ -182,6 +183,10 @@ void McpBridge::stop() {
 
     stop_flag_.store(true);
     sse_connected_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (active_stream_cancel_) active_stream_cancel_->store(true);
+    }
     cv_.notify_all();
 
     if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
@@ -208,6 +213,61 @@ void McpBridge::stop() {
         state_ = "disconnected";
     }
     emit_status();
+}
+
+
+bool McpBridge::ensure_ready_before_turn() {
+    if (!running_.load(std::memory_order_relaxed)) return false;
+
+    std::string sid;
+    std::string sname;
+    bool need_hb = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        sid = server_id_;
+        sname = server_name_.empty() ? "dustcode-desktop" : server_name_;
+        auto elapsed_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - last_heartbeat_tp_).count();
+        if (sid.empty() || elapsed_sec >= 25 || !sse_connected_.load(std::memory_order_relaxed)) {
+            need_hb = true;
+        }
+    }
+
+    if (need_hb && !sid.empty()) {
+        DustApiResult hb = api_.mcp_heartbeat(sid);
+        bool hb_failed = !hb.ok || (hb.data.is_object() && hb.data.contains("success") && !hb.data.get("success").as_bool(true));
+        if (!hb_failed) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            last_heartbeat_tp_ = std::chrono::steady_clock::now();
+        } else {
+            log("[MCP] pre-turn heartbeat expired (HTTP " + std::to_string(hb.status_code) + "); re-registering...");
+            McpRegistration re_reg = api_.mcp_register(sname);
+            if (re_reg.ok()) {
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    server_id_ = re_reg.server_id;
+                    last_event_id_.clear();
+                    state_ = "registered";
+                    last_error_.clear();
+                    last_heartbeat_tp_ = std::chrono::steady_clock::now();
+                    if (active_stream_cancel_) active_stream_cancel_->store(true);
+                }
+                sse_connected_.store(false);
+                cv_.notify_all();
+                log("[MCP] pre-turn re-registered serverId=" + re_reg.server_id);
+                emit_status();
+            }
+        }
+    }
+
+    if (!sse_connected_.load(std::memory_order_relaxed)) {
+        std::unique_lock<std::mutex> lk(cv_mutex_);
+        cv_.wait_for(lk, std::chrono::milliseconds(1500), [this]() {
+            return sse_connected_.load(std::memory_order_relaxed) ||
+                   stop_flag_.load(std::memory_order_relaxed);
+        });
+    }
+    return running_.load(std::memory_order_relaxed);
 }
 
 std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
@@ -242,7 +302,7 @@ std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
         result.set("capabilities", std::move(caps));
         Json server_info = Json::object();
         server_info.set("name", "dustcode-desktop");
-        server_info.set("version", "2.2.0");
+        server_info.set("version", "2.3.0");
         result.set("serverInfo", std::move(server_info));
         result.set("instructions", tools_.build_mcp_server_instructions());
         resp.set("result", std::move(result));
@@ -427,10 +487,17 @@ void McpBridge::heartbeat_loop(int interval_sec) {
                     last_event_id_.clear();
                     state_ = "registered";
                     last_error_.clear();
+                    last_heartbeat_tp_ = std::chrono::steady_clock::now();
+                    if (active_stream_cancel_) active_stream_cancel_->store(true);
                 }
+                sse_connected_.store(false);
+                cv_.notify_all();
                 log("[MCP] re-registered with serverId=" + re_reg.server_id);
                 emit_status();
             }
+        } else {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            last_heartbeat_tp_ = std::chrono::steady_clock::now();
         }
     }
 }
@@ -447,6 +514,21 @@ void McpBridge::sse_loop() {
             cursor = last_event_id_;
         }
 
+        std::atomic<bool> local_cancel{false};
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (stop_flag_.load(std::memory_order_relaxed)) break;
+            active_stream_cancel_ = &local_cancel;
+        }
+        struct StreamCancelGuard {
+            std::mutex& mtx;
+            std::atomic<bool>*& ptr;
+            ~StreamCancelGuard() {
+                std::lock_guard<std::mutex> lock(mtx);
+                ptr = nullptr;
+            }
+        } cancel_guard{state_mutex_, active_stream_cancel_};
+
         auto stream_start = std::chrono::steady_clock::now();
         DustApiResult r = api_.mcp_stream_requests(
             sid,
@@ -461,9 +543,11 @@ void McpBridge::sse_loop() {
                                       ? payload.get("request")
                                       : payload;
                 dispatch_rpc_async(sid, rpc);
-                return !stop_flag_.load(std::memory_order_relaxed) && (server_id() == sid);
+                return !stop_flag_.load(std::memory_order_relaxed) &&
+                       !local_cancel.load(std::memory_order_relaxed) &&
+                       (server_id() == sid);
             },
-            &stop_flag_,
+            &local_cancel,
             [this](int status_code) {
                 bool first_connect = !sse_connected_.exchange(true);
                 {
@@ -486,14 +570,18 @@ void McpBridge::sse_loop() {
         }
 
         if (stop_flag_.load(std::memory_order_relaxed)) break;
+        if (local_cancel.load(std::memory_order_relaxed)) {
+            backoff_ms = 50;
+            continue;
+        }
 
-        // Clean Dust SSE stream cycle ("data: done") -> reconnect immediately with zero delay,
+        // Clean Dust SSE stream cycle ("data: done" or 45s keepalive rollover) -> reconnect immediately,
         // matching dust-cli's CLIMcpTransport so we never miss Dust's 5s ClientSideRedisMCPTransport timeout.
         if (r.ok && r.ended_with_done) {
             backoff_ms = 200;
             auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - stream_start).count();
-            int pace_ms = (elapsed_ms >= 1000) ? 20 : 150;
+            int pace_ms = (elapsed_ms >= 200) ? 10 : 50;
             std::unique_lock<std::mutex> lk(cv_mutex_);
             cv_.wait_for(lk, std::chrono::milliseconds(pace_ms), [this]() {
                 return stop_flag_.load(std::memory_order_relaxed);

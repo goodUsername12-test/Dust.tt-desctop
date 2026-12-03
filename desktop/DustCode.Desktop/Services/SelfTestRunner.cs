@@ -47,7 +47,7 @@ public static class SelfTestRunner
         // 1. Verify bundled C++20 native DLL loads cleanly (even when dustcode.exe is copied alone to an empty folder!)
         string nativeVer = NativeBridge.GetVersion();
         Console.WriteLine($"Native C++20 Core version: {nativeVer}");
-        Check(nativeVer == "2.2.0", "Native C++20 core version == 2.2.0");
+        Check(nativeVer == "2.3.0", "Native C++20 core version == 2.3.0");
 
         // 2. Verify Dust model catalog completeness
         var models = DustModelCatalog.CreateDefaultModels();
@@ -70,6 +70,11 @@ public static class SelfTestRunner
         string lastCreateBody = "";
         string lastValidateBody = "";
         int pollCount = 0;
+        int mcpRegisterCount = 0;
+        var mcpInitResult = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mcpListResult = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mcpCallResult = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int mcpStreamOpened = 0;
 
         using var listener = new HttpListener();
         listener.Prefixes.Add(baseUrl + "/");
@@ -173,11 +178,21 @@ public static class SelfTestRunner
                 }
                 else if (method == "POST" && path.EndsWith("/mcp/register"))
                 {
+                    Interlocked.Increment(ref mcpRegisterCount);
                     ctx.Response.ContentType = "application/json";
                     payload = Encoding.UTF8.GetBytes("{\"serverId\":\"srv_win_mcp_1\",\"expiresAt\":\"2099-01-01T00:00:00Z\"}");
                     await ctx.Response.OutputStream.WriteAsync(payload);
                 }
-                else if (method == "POST" && (path.EndsWith("/mcp/heartbeat") || path.EndsWith("/mcp/deregister") || path.EndsWith("/mcp/results")))
+                else if (method == "POST" && path.EndsWith("/mcp/results"))
+                {
+                    if (body.Contains("\"id\":1")) mcpInitResult.TrySetResult(body);
+                    else if (body.Contains("\"id\":2")) mcpListResult.TrySetResult(body);
+                    else if (body.Contains("\"id\":3")) mcpCallResult.TrySetResult(body);
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"success\":true}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "POST" && (path.EndsWith("/mcp/heartbeat") || path.EndsWith("/mcp/deregister")))
                 {
                     ctx.Response.ContentType = "application/json";
                     payload = Encoding.UTF8.GetBytes("{\"success\":true}");
@@ -185,9 +200,55 @@ public static class SelfTestRunner
                 }
                 else if (method == "GET" && path.EndsWith("/mcp/requests"))
                 {
-                    ctx.Response.ContentType = "text/event-stream";
-                    payload = Encoding.UTF8.GetBytes(":connect\n\ndata: done\n\n");
-                    await ctx.Response.OutputStream.WriteAsync(payload);
+                    // Handle /mcp/requests concurrently so POST /mcp/results can arrive while this SSE stream stays OPEN!
+                    bool firstStream = Interlocked.Increment(ref mcpStreamOpened) == 1;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            ctx.Response.SendChunked = true;
+                            ctx.Response.ContentType = "text/event-stream";
+                            byte[] connBytes = Encoding.UTF8.GetBytes(":connect\n\n");
+                            await ctx.Response.OutputStream.WriteAsync(connBytes);
+                            await ctx.Response.OutputStream.FlushAsync();
+
+                            if (firstStream)
+                            {
+                                // 1) Push small (<200B) initialize over OPEN stream and WAIT for POST /mcp/results (id=1).
+                                // This directly verifies WinHttpQueryDataAvailable does NOT block waiting for 8192 bytes!
+                                byte[] initEv = Encoding.UTF8.GetBytes("data: {\"eventId\":\"e1\",\"data\":{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}}\n\n");
+                                await ctx.Response.OutputStream.WriteAsync(initEv);
+                                await ctx.Response.OutputStream.FlushAsync();
+                                await Task.WhenAny(mcpInitResult.Task, Task.Delay(4000, serverCts.Token));
+
+                                // 2) Push tools/list over the SAME OPEN stream and WAIT for POST /mcp/results (id=2).
+                                byte[] listEv = Encoding.UTF8.GetBytes("data: {\"eventId\":\"e2\",\"data\":{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}}\n\n");
+                                await ctx.Response.OutputStream.WriteAsync(listEv);
+                                await ctx.Response.OutputStream.FlushAsync();
+                                await Task.WhenAny(mcpListResult.Task, Task.Delay(4000, serverCts.Token));
+
+                                // 3) Push tools/call (list_dir) over the SAME OPEN stream and WAIT for POST /mcp/results (id=3).
+                                byte[] callEv = Encoding.UTF8.GetBytes("data: {\"eventId\":\"e3\",\"data\":{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_dir\",\"arguments\":{\"path\":\".\"}}}}\n\n");
+                                await ctx.Response.OutputStream.WriteAsync(callEv);
+                                await ctx.Response.OutputStream.FlushAsync();
+                                await Task.WhenAny(mcpCallResult.Task, Task.Delay(4000, serverCts.Token));
+                            }
+                            else
+                            {
+                                await Task.Delay(250, serverCts.Token);
+                            }
+
+                            byte[] doneEv = Encoding.UTF8.GetBytes("data: done\n\n");
+                            await ctx.Response.OutputStream.WriteAsync(doneEv);
+                            await ctx.Response.OutputStream.FlushAsync();
+                        }
+                        catch { }
+                        finally
+                        {
+                            try { ctx.Response.OutputStream.Close(); } catch { }
+                        }
+                    });
+                    continue;
                 }
                 else if (method == "POST" && path.EndsWith("/assistant/conversations"))
                 {
@@ -308,8 +369,35 @@ public static class SelfTestRunner
             Check(rScope.GetProperty("ok").GetBoolean() && rScope.GetProperty("filesystemScope").GetString() == "full_pc", "set_filesystem_scope switches to full_pc");
             var rDrives = bridge.CallSync(new { cmd = "list_drives" });
             Check(rDrives.GetProperty("ok").GetBoolean() && rDrives.GetProperty("drives").GetArrayLength() >= 1, "list_drives enumerates Windows drives");
-            var rDiag = bridge.CallSync(new { cmd = "get_mcp_diagnostics" });
-            Check(rDiag.GetProperty("ok").GetBoolean() && rDiag.TryGetProperty("state", out _), "get_mcp_diagnostics returns live telemetry");
+            // Start Native Client-Side MCP bridge and verify REAL open-stream WinHTTP handshake (initialize -> tools/list -> tools/call)!
+            var rMcp1 = bridge.CallSync(new { cmd = "start_mcp_bridge" });
+            Check(rMcp1.GetProperty("ok").GetBoolean() && rMcp1.GetProperty("active").GetBoolean(), "start_mcp_bridge active");
+            // Calling start_mcp_bridge again for the same workspace must be idempotent (no duplicate /mcp/register!)
+            var rMcp2 = bridge.CallSync(new { cmd = "start_mcp_bridge" });
+            Check(rMcp2.GetProperty("ok").GetBoolean() && mcpRegisterCount == 1, "start_mcp_bridge is idempotent (no duplicate registration)");
+
+            bool initOk = mcpInitResult.Task.Wait(TimeSpan.FromSeconds(5));
+            bool listOk = mcpListResult.Task.Wait(TimeSpan.FromSeconds(5));
+            bool callOk = mcpCallResult.Task.Wait(TimeSpan.FromSeconds(5));
+            Check(initOk && mcpInitResult.Task.Result.Contains("2025-03-26"), "Open-stream WinHTTP MCP initialize completed without 8KB blocking");
+            Check(listOk && mcpListResult.Task.Result.Contains("list_dir") && mcpListResult.Task.Result.Contains("read_file"), "Open-stream WinHTTP MCP tools/list delivered 11 local tools");
+            Check(callOk && mcpCallResult.Task.Result.Contains("hello.txt"), "Open-stream WinHTTP MCP tools/call(list_dir) returned real local Windows file hello.txt");
+
+            JsonElement rDiag = default;
+            for (int waitIdx = 0; waitIdx < 40; waitIdx++)
+            {
+                rDiag = bridge.CallSync(new { cmd = "get_mcp_diagnostics" });
+                if (rDiag.GetProperty("ok").GetBoolean() &&
+                    rDiag.GetProperty("state").GetString() == "active" &&
+                    rDiag.GetProperty("toolsListed").GetBoolean() &&
+                    rDiag.GetProperty("toolCallCount").GetInt32() >= 1)
+                {
+                    break;
+                }
+                Thread.Sleep(50);
+            }
+            Check(rDiag.GetProperty("ok").GetBoolean() && rDiag.GetProperty("state").GetString() == "active", "get_mcp_diagnostics reports active state after real handshake");
+            Check(rDiag.GetProperty("toolsListed").GetBoolean() && rDiag.GetProperty("toolCallCount").GetInt32() >= 1, "get_mcp_diagnostics records toolsListed=true and toolCallCount>=1");
 
             // 4. Verify WPF XAML resources, App, MainViewModel, MainWindow, and LoginDialog instantiate without any XAML/binding exceptions!
             try
