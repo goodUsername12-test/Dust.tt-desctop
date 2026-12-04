@@ -17,10 +17,11 @@ enum class AuthMode {
 };
 
 enum class ApprovalMode {
-    ReadOnly,  // Plan mode: read/search only; block all mutations and shell commands
-    Suggest,   // Auto-allow read-only tools; ask before writes, edits, moves, deletes, commands
-    AutoEdit,  // Auto-allow reads + file writes/edits/moves/patches; ask before deletes and commands
-    FullAuto   // Auto-allow all local tools within the active sandbox/filesystem scope
+    ReadOnly,          // Plan mode: read/search only; block all mutations and shell commands
+    Suggest,           // Auto-allow read-only tools; ask before writes, edits, moves, deletes, commands
+    AutoEdit,          // Auto-allow reads + file writes/edits/moves/patches; ask before deletes and commands
+    FullAuto,          // Auto-allow normal local tools; still prompts on critical-risk commands & .git internals
+    UnrestrictedAuto   // Zero-prompt autonomous mode: auto-allows all local & server tools without approval dialogs
 };
 
 enum class FilesystemScope {

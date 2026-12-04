@@ -309,8 +309,9 @@
 
                             <StackPanel Margin="0,0,8,4">
                                 <TextBlock Text="Coding Mode" FontSize="10" Foreground="{StaticResource TextMuted}" Margin="2,0,0,2" />
-                                <ComboBox Width="106" ItemsSource="{Binding ApprovalModes}" SelectedItem="{Binding ApprovalMode}"
-                                          Style="{StaticResource DarkComboBox}" />
+                                <ComboBox Width="138" ItemsSource="{Binding ApprovalModes}" SelectedItem="{Binding ApprovalMode}"
+                                          Style="{StaticResource DarkComboBox}"
+                                          ToolTip="Choose unrestricted-auto for zero approval prompts across all local and workspace tools" />
                             </StackPanel>
 
                             <StackPanel Margin="0,0,8,4">
@@ -336,6 +337,9 @@
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
                                 <CheckBox Content="Show Thinking" IsChecked="{Binding ShowThoughtsByDefault}"
                                           Foreground="{StaticResource TextSecondary}" FontSize="11" Margin="0,0,10,0" VerticalAlignment="Center" />
+                                <CheckBox Content="Unrestricted Auto (Zero Prompts)" IsChecked="{Binding IsUnrestrictedAuto, Mode=OneWay}"
+                                          Foreground="{StaticResource AccentGreen}" FontWeight="SemiBold" FontSize="11" Margin="0,0,10,0" VerticalAlignment="Center"
+                                          Click="ChkUnrestrictedAuto_Click" ToolTip="Execute all local files, commands, Git, and workspace tools automatically without approval prompts" />
                                 <CheckBox Content="Full PC Access" IsChecked="{Binding AllowOutsideWorkspace}"
                                           Foreground="{StaticResource AccentAmber}" FontSize="11" VerticalAlignment="Center"
                                           Click="ChkAllowOutside_Click" ToolTip="Shortcut toggle for Full PC (All Drives) file access" />

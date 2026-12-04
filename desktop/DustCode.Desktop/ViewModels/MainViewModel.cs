@@ -110,7 +110,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<TodoPlanItem> PlanTodos { get; } = new();
     public ObservableCollection<BackgroundJobItem> BackgroundJobs { get; } = new();
 
-    public List<string> ApprovalModes { get; } = new() { "read-only", "suggest", "auto-edit", "full-auto" };
+    public List<string> ApprovalModes { get; } = new() { "read-only", "suggest", "auto-edit", "full-auto", "unrestricted-auto" };
     public List<AccessScopeOption> AccessScopes { get; } = new()
     {
         new AccessScopeOption { Value = "project", Label = "Project Folder" },
@@ -257,15 +257,24 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    public bool IsUnrestrictedAuto => string.Equals(_approvalMode, "unrestricted-auto", StringComparison.OrdinalIgnoreCase);
+
     public string ApprovalMode
     {
         get => _approvalMode;
         set
         {
-            if (SetProperty(ref _approvalMode, value) && !_suppressSelectionSideEffects)
+            if (SetProperty(ref _approvalMode, value))
             {
-                _ = _bridge.CallAsync(new { cmd = "set_approval_mode", mode = value });
-                AppendLog($"Approval mode changed to: {value}");
+                RaisePropertyChanged(nameof(IsUnrestrictedAuto));
+                if (!_suppressSelectionSideEffects)
+                {
+                    _ = _bridge.CallAsync(new { cmd = "set_approval_mode", mode = value });
+                    StatusBarText = IsUnrestrictedAuto
+                        ? "UNRESTRICTED AUTO ACTIVE (zero approval prompts for local & workspace tools)"
+                        : $"Approval mode: {value}";
+                    AppendLog($"Approval mode changed to: {value}");
+                }
             }
         }
     }
@@ -386,7 +395,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public async Task InitializeAsync()
     {
-        AppendLog($"DustCode Desktop 2.5.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
+        AppendLog($"DustCode Desktop 2.6.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
         await RefreshFromConfigAsync();
         await RefreshProjectTreeAsync();
     }

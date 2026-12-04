@@ -479,4 +479,25 @@ public partial class MainWindow : Window
     {
         await _vm.RefreshGitDiffAsync();
     }
+
+    private void ChkUnrestrictedAuto_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_vm.IsUnrestrictedAuto)
+        {
+            if (MessageBox.Show(
+                    "Enable Unrestricted Auto Mode (Zero Approval Prompts)?\n\n" +
+                    "DustCode will execute all local file edits, patches, commands, builds, Git operations, and workspace tools automatically without asking for approval.\n\n" +
+                    "Continuous audit logging, secret redaction, timeouts, and Esc/Cancel remain active.",
+                    "Enable Unrestricted Auto Mode",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning) == MessageBoxResult.Yes)
+            {
+                _vm.ApprovalMode = "unrestricted-auto";
+            }
+        }
+        else
+        {
+            _vm.ApprovalMode = "suggest";
+        }
+    }
 }

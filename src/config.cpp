@@ -205,6 +205,7 @@ std::string approval_mode_to_string(ApprovalMode m) {
         case ApprovalMode::Suggest: return "suggest";
         case ApprovalMode::AutoEdit: return "auto-edit";
         case ApprovalMode::FullAuto: return "full-auto";
+        case ApprovalMode::UnrestrictedAuto: return "unrestricted-auto";
     }
     return "suggest";
 }
@@ -214,6 +215,8 @@ std::optional<ApprovalMode> approval_mode_from_string(std::string_view s) {
     if (s == "suggest" || s == "ask") return ApprovalMode::Suggest;
     if (s == "auto-edit" || s == "auto_edit") return ApprovalMode::AutoEdit;
     if (s == "full-auto" || s == "full_auto" || s == "auto") return ApprovalMode::FullAuto;
+    if (s == "unrestricted-auto" || s == "unrestricted_auto" ||
+        s == "unrestricted" || s == "yolo") return ApprovalMode::UnrestrictedAuto;
     return std::nullopt;
 }
 

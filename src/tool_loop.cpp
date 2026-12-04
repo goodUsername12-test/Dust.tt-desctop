@@ -368,7 +368,8 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                 if (is_local_mcp_server_action(ev, local_mcp_sid) ||
                     auto_github ||
                     ev.action_stake == "never_ask" ||
-                    tools_.approval_mode() == ApprovalMode::FullAuto) {
+                    tools_.approval_mode() == ApprovalMode::FullAuto ||
+                    tools_.approval_mode() == ApprovalMode::UnrestrictedAuto) {
                     decision = "approved";
                 } else if (cb.on_approve_server_action_ex) {
                     ServerActionApprovalInfo info;

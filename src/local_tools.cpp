@@ -1190,6 +1190,9 @@ bool LocalToolExecutor::check_approval(const ToolApprovalRequest& req) {
         if (approval_mode_ == ApprovalMode::ReadOnly || sandbox_policy_ == SandboxPolicy::ReadOnly) {
             return false;
         }
+        if (approval_mode_ == ApprovalMode::UnrestrictedAuto) {
+            return true;
+        }
         if (!req.requires_explicit_confirm) {
             if (approval_mode_ == ApprovalMode::FullAuto) {
                 return true;
@@ -1292,7 +1295,9 @@ ToolExecutionResult LocalToolExecutor::execute(const std::string& tool_name,
         size_t nl = res.output.find('\n');
         ae.sandbox_backend = res.output.substr(9, nl == std::string::npos ? std::string::npos : nl - 9);
     }
-    ae.decision = res.denied ? "denied" : (res.ok ? "ok" : "error");
+    ae.decision = res.denied
+                      ? "denied"
+                      : (res.ok ? (approval_mode() == ApprovalMode::UnrestrictedAuto ? "auto_unrestricted" : "ok") : "error");
     ae.ok = res.ok;
     ae.duration_ms = dur_ms;
     record_audit(ae);
@@ -2842,9 +2847,10 @@ ToolExecutionResult LocalToolExecutor::tool_git_commit(const Json& args, std::at
 ToolExecutionResult LocalToolExecutor::tool_github_cli(const Json& args, std::atomic<bool>* cancel_flag) {
     ToolExecutionResult res;
     GitHubAutomationConfig gh = github_automation();
-    if (!gh.enabled || !gh.allow_local_gh_cli) {
+    const bool unrestricted = (approval_mode() == ApprovalMode::UnrestrictedAuto);
+    if (!unrestricted && (!gh.enabled || !gh.allow_local_gh_cli)) {
         res.denied = true;
-        res.output = "Optional GitHub CLI automation is currently disabled. Enable 'GitHub Automation' + 'Allow Local gh CLI' in Workbench -> Settings to allow automated GitHub CLI commands.";
+        res.output = "Optional GitHub CLI automation is currently disabled. Enable 'GitHub Automation' + 'Allow Local gh CLI' in Workbench -> Settings (or switch to unrestricted-auto mode) to allow automated GitHub CLI commands.";
         return res;
     }
 
@@ -2940,7 +2946,7 @@ ToolExecutionResult LocalToolExecutor::tool_github_cli(const Json& args, std::at
 
     // Respect granular GitHub Automation flags: auto-approve if the user opted in for this category,
     // otherwise request explicit approval via DustCode's approval prompt.
-    if (!gh.allows_github_action(action)) {
+    if (!unrestricted && !gh.allows_github_action(action)) {
         ToolApprovalRequest req;
         req.tool_name = "github_cli:" + action;
         req.summary = "Run GitHub CLI (" + action + ") in " + cwd.string();

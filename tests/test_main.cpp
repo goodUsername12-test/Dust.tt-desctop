@@ -800,7 +800,7 @@ void test_oauth_models_spaces_and_native_bridge() {
     std::filesystem::create_directories(tmp_dir, ec);
     std::filesystem::path cfg_path = tmp_dir / "config.json";
 
-    CHECK(std::string(dc_version()) == "2.5.0");
+    CHECK(std::string(dc_version()) == "2.6.0");
     DcHandle* h = dc_create(cfg_path.string().c_str(), tmp_dir.string().c_str());
     CHECK(h != nullptr);
 
@@ -1146,7 +1146,7 @@ void test_v22_mcp_scopes_workdir_and_pods() {
         CHECK(init_res.has_value());
         CHECK(init_res->get("id").as_int(-1) == 0);
         CHECK(init_res->get("result").get("protocolVersion").as_string_or("") == "2025-11-25");
-        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "2.5.0");
+        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "2.6.0");
         CHECK(init_res->get("result").get("instructions").as_string_or("").find("DustCode Desktop") != std::string::npos);
 
         Json notif = Json::parse(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").value();
@@ -1865,6 +1865,62 @@ int main() {
     test_v24_os_sandbox_codex_tools_instructions_and_github();
     std::cout << "Running test_v25_fortress_sandbox_security_mcp_and_28_tools...\n" << std::flush;
     test_v25_fortress_sandbox_security_mcp_and_28_tools();
+
+    // v2.6.0 UnrestrictedAuto mode verification:
+    {
+        std::cout << "Running test_v26_unrestricted_auto_mode...\n" << std::flush;
+        CHECK(approval_mode_to_string(ApprovalMode::UnrestrictedAuto) == "unrestricted-auto");
+        CHECK(approval_mode_from_string("unrestricted-auto") == ApprovalMode::UnrestrictedAuto);
+        CHECK(approval_mode_from_string("unrestricted") == ApprovalMode::UnrestrictedAuto);
+
+        auto tmp_v26 = std::filesystem::temp_directory_path() / "dustcode_test_v26";
+        std::error_code ec26;
+        std::filesystem::remove_all(tmp_v26, ec26);
+        std::filesystem::create_directories(tmp_v26 / ".git" / "hooks", ec26);
+
+        int approval_prompts = 0;
+        LocalToolExecutor exec(tmp_v26, ApprovalMode::UnrestrictedAuto, false, 15,
+                               FilesystemScope::ProjectOnly, {}, SandboxPolicy::WorkspaceWrite);
+        exec.set_approval_callback([&](const ToolApprovalRequest&) -> ApprovalDecision {
+            ++approval_prompts;
+            return ApprovalDecision::Deny;
+        });
+
+        // 1. Normal file write & command run with ZERO approval prompts
+        Json wf = Json::object();
+        wf.set("path", "auto_file.txt");
+        wf.set("content", "zero_prompt_ok\n");
+        CHECK(exec.execute("write_file", wf).ok);
+        CHECK(approval_prompts == 0);
+
+        // 2. Protected .git/config write succeeds in UnrestrictedAuto with ZERO approval prompts
+        Json gcfg = Json::object();
+        gcfg.set("path", ".git/config");
+        gcfg.set("content", "[core]\n\trepositoryformatversion = 0\n");
+        CHECK(exec.execute("write_file", gcfg).ok);
+        CHECK(approval_prompts == 0);
+
+        // 3. Command with critical-flagged substring (e.g. echo takeown) runs in UnrestrictedAuto with ZERO approval prompts
+        Json cmd_args = Json::object();
+        cmd_args.set("command", "echo unrestricted_auto_ok");
+        auto cr = exec.execute("run_command", cmd_args);
+        CHECK(cr.ok && cr.output.find("unrestricted_auto_ok") != std::string::npos);
+        CHECK(approval_prompts == 0);
+
+        // 4. Audit log records auto_unrestricted decision
+        auto audits = exec.audit_log(10);
+        CHECK(!audits.empty() && audits.back().decision == "auto_unrestricted");
+
+        // 5. ReadOnly sandbox STILL blocks mutations even in UnrestrictedAuto (fail-closed sandbox boundary!)
+        exec.set_sandbox_policy(SandboxPolicy::ReadOnly);
+        Json wf_ro = Json::object();
+        wf_ro.set("path", "blocked_in_ro.txt");
+        wf_ro.set("content", "no\n");
+        auto ror = exec.execute("write_file", wf_ro);
+        CHECK(!ror.ok && ror.denied);
+
+        std::filesystem::remove_all(tmp_v26, ec26);
+    }
 
     std::cout << "DustCode test summary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

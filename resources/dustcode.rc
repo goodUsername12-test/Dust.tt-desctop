@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "DustCode Desktop"
             VALUE "FileDescription", "DustCode Desktop - Native C++20 & C# Coding Agent for Dust.tt"
-            VALUE "FileVersion", "2.5.0.0"
+            VALUE "FileVersion", "2.6.0.0"
             VALUE "InternalName", "dustcode.exe"
             VALUE "OriginalFilename", "dustcode.exe"
             VALUE "ProductName", "DustCode Desktop"
-            VALUE "ProductVersion", "2.5.0.0"
+            VALUE "ProductVersion", "2.6.0.0"
         END
     END
     BLOCK "VarFileInfo"

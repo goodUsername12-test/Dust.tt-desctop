@@ -21,7 +21,7 @@
 namespace dustcode {
 namespace {
 
-constexpr const char* kVersion = "2.5.0";
+constexpr const char* kVersion = "2.6.0";
 
 std::atomic<bool> g_turn_cancel{false};
 std::atomic<bool> g_in_turn{false};
@@ -88,7 +88,8 @@ void print_help() {
         << "  -c, --conversation <id> Continue an existing Dust conversation\n"
         << "  -d, --dir <path>      Workspace root directory (default: current directory)\n"
         << "  --auto                Enable full-auto approval inside workspace\n"
-        << "  --approval <mode>     Approval mode: suggest | auto-edit | full-auto\n"
+        << "  --approval <mode>     Approval mode: suggest | auto-edit | full-auto | unrestricted-auto\n"
+        << "  --unrestricted        Enable unrestricted-auto mode (zero approval prompts)\n"
         << "  --allow-outside       Allow file access outside the workspace directory\n"
         << "  --thoughts            Show agent chain-of-thought tokens\n"
         << "  --json                Output JSON in non-interactive (-m) mode\n\n"
@@ -107,7 +108,7 @@ void print_chat_help() {
         << "  /switch <name|sId>       Switch active Dust agent\n"
         << "  /new                     Start a fresh conversation\n"
         << "  /resume <cId>            Resume an existing conversation ID\n"
-        << "  /mode <suggest|auto-edit|full-auto>  Set local tool approval policy\n"
+        << "  /mode <suggest|auto-edit|full-auto|unrestricted-auto>  Set local tool approval policy\n"
         << "  /auto                    Toggle full-auto approval on/off\n"
         << "  /sandbox <on|off>        Restrict/allow file access outside workspace\n"
         << "  /thoughts <on|off>       Show/hide chain-of-thought streaming\n"
@@ -159,6 +160,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::string& err) {
             opts.workdir = std::filesystem::path(*v);
         } else if (arg == "--auto") {
             opts.approval_override = ApprovalMode::FullAuto;
+        } else if (arg == "--unrestricted") {
+            opts.approval_override = ApprovalMode::UnrestrictedAuto;
         } else if (arg == "--approval") {
             auto v = need_val(arg.c_str());
             if (!v) return false;
@@ -552,7 +555,7 @@ int cmd_chat(const CliOptions& opts) {
                     tools.set_approval_mode(*am);
                     std::cout << "Approval mode set to: " << approval_mode_to_string(*am) << "\n";
                 } else {
-                    std::cout << "Usage: /mode suggest | auto-edit | full-auto\n";
+                    std::cout << "Usage: /mode read-only | suggest | auto-edit | full-auto | unrestricted-auto\n";
                 }
             } else if (cmd == "/sandbox") {
                 if (rest == "off") {

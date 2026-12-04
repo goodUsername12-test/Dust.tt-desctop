@@ -47,7 +47,7 @@ public static class SelfTestRunner
         // 1. Verify bundled C++20 native DLL loads cleanly (even when dustcode.exe is copied alone to an empty folder!)
         string nativeVer = NativeBridge.GetVersion();
         Console.WriteLine($"Native C++20 Core version: {nativeVer}");
-        Check(nativeVer == "2.5.0", "Native C++20 core version == 2.5.0");
+        Check(nativeVer == "2.6.0", "Native C++20 core version == 2.6.0");
 
         // 2. Verify Dust model catalog completeness
         var models = DustModelCatalog.CreateDefaultModels();
@@ -437,7 +437,7 @@ public static class SelfTestRunner
                 app.InitializeComponent();
                 var vm = new MainViewModel(bridge, Dispatcher.CurrentDispatcher);
                 Check(vm.Models.Count >= 40, "MainViewModel instantiated with full Dust model catalog");
-                Check(vm.AccessScopes.Count == 3 && vm.ApprovalModes.Contains("read-only"), "MainViewModel exposes AccessScopes & read-only mode");
+                Check(vm.AccessScopes.Count == 3 && vm.ApprovalModes.Contains("read-only") && vm.ApprovalModes.Contains("unrestricted-auto"), "MainViewModel exposes AccessScopes, read-only & unrestricted-auto modes");
                 var frame = new DispatcherFrame();
                 Task loadTask = vm.LoadWorkspaceDataAsync();
                 _ = Task.WhenAny(loadTask, Task.Delay(TimeSpan.FromSeconds(15)))
