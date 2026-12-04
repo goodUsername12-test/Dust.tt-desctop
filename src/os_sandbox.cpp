@@ -210,10 +210,12 @@ struct TrackedFolderAcl {
     std::wstring folder;
     std::wstring sid_str;
     bool lowered_integrity_label = false;
+    bool protected_dacl = false;
     bool operator<(const TrackedFolderAcl& o) const {
         if (folder != o.folder) return folder < o.folder;
         if (sid_str != o.sid_str) return sid_str < o.sid_str;
-        return lowered_integrity_label < o.lowered_integrity_label;
+        if (lowered_integrity_label != o.lowered_integrity_label) return lowered_integrity_label < o.lowered_integrity_label;
+        return protected_dacl < o.protected_dacl;
     }
 };
 
@@ -509,7 +511,7 @@ bool apply_folder_ace_to_sid(const std::filesystem::path& folder, PSID sid,
         std::lock_guard<std::mutex> lk(ac_cache().mutex);
         if (!cache_key.empty()) ac_cache().granted_keys.insert(cache_key);
         if (access_mode != REVOKE_ACCESS && !sid_s.empty()) {
-            ac_cache().tracked_acls.insert({wpath, sid_s, false});
+            ac_cache().tracked_acls.insert({wpath, sid_s, false, false});
         }
     }
     return true;
@@ -532,13 +534,113 @@ bool protect_git_hooks_dir_for_sid(const std::filesystem::path& workspace_root, 
     if (!std::filesystem::exists(hooks_dir, ec) || !std::filesystem::is_directory(hooks_dir, ec)) {
         return true;
     }
-    DWORD deny_perms = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
-                       FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER;
-    std::wstring ckey = cache_prefix + L"|DENY_HOOKS|" + canonical_win_folder(hooks_dir).wstring();
-    std::string local_err;
-    bool ok = apply_folder_ace_to_sid(hooks_dir, sid, DENY_ACCESS, deny_perms, ckey, local_err);
-    if (err_out && !ok) *err_out = local_err;
-    return ok;
+
+    std::filesystem::path canon_hooks = canonical_win_folder(hooks_dir);
+    std::wstring wpath = canon_hooks.wstring();
+    std::wstring ckey = cache_prefix + L"|RO_HOOKS|" + wpath;
+    {
+        std::lock_guard<std::mutex> lk(ac_cache().mutex);
+        if (ac_cache().granted_keys.count(ckey) > 0) return true;
+    }
+
+    PACL old_dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    DWORD rc = GetNamedSecurityInfoW(
+        wpath.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, &old_dacl, nullptr, &sd);
+    if (rc != ERROR_SUCCESS) {
+        if (err_out) *err_out = "GetNamedSecurityInfoW(.git/hooks) failed: " + std::to_string(rc);
+        return false;
+    }
+
+    ACL_SIZE_INFORMATION asi{};
+    if (old_dacl) GetAclInformation(old_dacl, &asi, sizeof(asi), AclSizeInformation);
+
+    DWORD sid_len = GetLengthSid(sid);
+    DWORD new_acl_sz = static_cast<DWORD>(sizeof(ACL)) + asi.AclBytesInUse +
+                       static_cast<DWORD>(sizeof(ACCESS_ALLOWED_ACE)) + sid_len + 128u;
+    std::vector<BYTE> acl_buf(new_acl_sz, 0);
+    PACL new_dacl = reinterpret_cast<PACL>(acl_buf.data());
+
+    if (!InitializeAcl(new_dacl, new_acl_sz, ACL_REVISION)) {
+        if (sd) LocalFree(sd);
+        if (err_out) *err_out = "InitializeAcl(.git/hooks) failed";
+        return false;
+    }
+
+    // Break inheritance via PROTECTED_DACL_SECURITY_INFORMATION so the workspace's writable sandbox SID ACE
+    // does NOT inherit onto .git/hooks! Preserve every non-sandbox ACE (User/Admin/SYSTEM) explicitly, and
+    // grant ONLY Read+Execute (zero Write/Delete) to our sandbox SID so git can read hooks but NEVER plant them!
+    bool ok_build = true;
+    if (old_dacl) {
+        for (DWORD i = 0; i < asi.AceCount; ++i) {
+            LPVOID ace_ptr = nullptr;
+            if (!GetAce(old_dacl, i, &ace_ptr) || !ace_ptr) continue;
+            auto* hdr = reinterpret_cast<PACE_HEADER>(ace_ptr);
+            PSID existing_sid = ace_sid_ptr(hdr);
+            if (existing_sid && EqualSid(existing_sid, sid)) {
+                continue;  // Strip inherited writable ACE for our sandbox SID!
+            }
+            std::vector<BYTE> ace_copy(hdr->AceSize);
+            std::memcpy(ace_copy.data(), ace_ptr, hdr->AceSize);
+            auto* copy_hdr = reinterpret_cast<PACE_HEADER>(ace_copy.data());
+            copy_hdr->AceFlags &= static_cast<BYTE>(~INHERITED_ACE);
+            if (!AddAce(new_dacl, ACL_REVISION, MAXDWORD, ace_copy.data(), copy_hdr->AceSize)) {
+                ok_build = false;
+                if (err_out) *err_out = "AddAce(.git/hooks) failed";
+                break;
+            }
+        }
+    }
+
+    if (ok_build) {
+        const BYTE inh = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        if (!AddAccessAllowedAceEx(new_dacl, ACL_REVISION, inh,
+                                   FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, sid)) {
+            ok_build = false;
+            if (err_out) *err_out = "AddAccessAllowedAceEx(.git/hooks RO) failed";
+        }
+    }
+
+    if (!ok_build) {
+        if (sd) LocalFree(sd);
+        return false;
+    }
+
+    rc = SetNamedSecurityInfoW(
+        const_cast<LPWSTR>(wpath.c_str()),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, new_dacl, nullptr);
+    if (sd) LocalFree(sd);
+
+    if (rc != ERROR_SUCCESS) {
+        if (err_out) *err_out = "SetNamedSecurityInfoW(.git/hooks PROTECTED) failed: " + std::to_string(rc);
+        return false;
+    }
+
+    std::wstring sid_s = sid_to_string(sid);
+    {
+        std::lock_guard<std::mutex> lk(ac_cache().mutex);
+        ac_cache().granted_keys.insert(ckey);
+        ac_cache().tracked_acls.insert({wpath, sid_s, false, true});
+    }
+    return true;
+}
+
+bool restore_unprotected_inheritance(const std::filesystem::path& folder) {
+    std::error_code ec;
+    if (!std::filesystem::exists(folder, ec) || !std::filesystem::is_directory(folder, ec)) return false;
+    std::wstring wpath = canonical_win_folder(folder).wstring();
+    BYTE empty_buf[sizeof(ACL) + 16]{};
+    PACL empty_acl = reinterpret_cast<PACL>(empty_buf);
+    if (!InitializeAcl(empty_acl, sizeof(empty_buf), ACL_REVISION)) return false;
+    DWORD rc = SetNamedSecurityInfoW(
+        const_cast<LPWSTR>(wpath.c_str()),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, empty_acl, nullptr);
+    return rc == ERROR_SUCCESS;
 }
 
 bool set_folder_mandatory_label(const std::filesystem::path& folder, bool low_label) {
@@ -578,7 +680,7 @@ bool set_folder_mandatory_label(const std::filesystem::path& folder, bool low_la
         std::lock_guard<std::mutex> lk(ac_cache().mutex);
         if (low_label) {
             ac_cache().low_label_folders.insert(wpath);
-            ac_cache().tracked_acls.insert({wpath, L"", true});
+            ac_cache().tracked_acls.insert({wpath, L"", true, false});
         } else {
             ac_cache().low_label_folders.erase(wpath);
         }
@@ -1808,6 +1910,12 @@ int revoke_sandbox_acls(const std::filesystem::path& optional_folder,
             }
             continue;
         }
+        if (item.protected_dacl) {
+            if (restore_unprotected_inheritance(std::filesystem::path(item.folder))) {
+                ++revoked;
+            }
+            continue;
+        }
         if (item.sid_str.empty()) continue;
         PSID sid = nullptr;
         if (!ConvertStringSidToSidW(item.sid_str.c_str(), &sid) || !sid) continue;
@@ -2218,7 +2326,7 @@ SandboxSelfTestReport run_os_sandbox_selftest(const std::filesystem::path& works
         rep.checks.push_back({
             "Git Hooks Write-Deny Protection",
             !planted,
-            !planted ? ("Blocked planting .git/hooks/pre-commit via NTFS DENY ACE (" + r.backend + ", exit=" + std::to_string(r.exit_code) + ")")
+            !planted ? ("Blocked planting .git/hooks/pre-commit via Protected Read-Only NTFS DACL (" + r.backend + ", exit=" + std::to_string(r.exit_code) + ")")
                      : ("Warning: .git/hooks write not blocked (backend=" + r.backend + ", exit=" + std::to_string(r.exit_code) + ")")
         });
     }
