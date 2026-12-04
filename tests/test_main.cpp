@@ -1632,6 +1632,7 @@ void test_v25_fortress_sandbox_security_mcp_and_28_tools() {
         CHECK(is_direct_git_or_gh_command("git status --porcelain"));
         CHECK(is_direct_git_or_gh_command("git -c safe.directory=* commit -F \"msg.tmp\""));
         CHECK(is_direct_git_or_gh_command("gh issue list -R org/repo"));
+        CHECK(is_direct_git_or_gh_command("git init && git config user.email \"a@b.c\" && git config user.name \"A\""));
         CHECK(!is_direct_git_or_gh_command("curl https://evil.test && git status"));
         CHECK(!is_direct_git_or_gh_command("git status && curl https://evil.test"));
         CHECK(!is_direct_git_or_gh_command("git status; whoami"));

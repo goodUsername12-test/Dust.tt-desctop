@@ -363,6 +363,30 @@ bool acquire_appcontainer_sid(SandboxPolicy policy, const std::filesystem::path&
     return false;
 }
 
+std::filesystem::path canonical_win_folder(const std::filesystem::path& folder) {
+    std::error_code ec;
+    auto canon = std::filesystem::canonical(folder, ec);
+    if (!ec) return canon;
+    ec.clear();
+    auto wcanon = std::filesystem::weakly_canonical(folder, ec);
+    return ec ? folder.lexically_normal() : wcanon;
+}
+
+PSID ace_sid_ptr(PACE_HEADER hdr) {
+    if (!hdr) return nullptr;
+    if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+        return &reinterpret_cast<ACCESS_ALLOWED_ACE*>(hdr)->SidStart;
+    }
+    if (hdr->AceType == ACCESS_DENIED_ACE_TYPE) {
+        return &reinterpret_cast<ACCESS_DENIED_ACE*>(hdr)->SidStart;
+    }
+    return nullptr;
+}
+
+// Pure Win32 explicit ACE manipulation:
+// - mode == GRANT_ACCESS: copies non-inherited ACEs (excluding prior ACEs for `sid`) and appends explicit ALLOW ACE.
+// - mode == DENY_ACCESS: inserts explicit ACCESS_DENIED_ACE at INDEX 0 before all ALLOW & inherited ACEs.
+// - mode == REVOKE_ACCESS: removes all explicit ALLOW and DENY ACEs matching `sid`.
 bool apply_folder_ace_to_sid(const std::filesystem::path& folder, PSID sid,
                              ACCESS_MODE access_mode, DWORD perms,
                              const std::wstring& cache_key, std::string& err_out) {
@@ -376,6 +400,9 @@ bool apply_folder_ace_to_sid(const std::filesystem::path& folder, PSID sid,
         return false;
     }
 
+    std::filesystem::path canon_folder = canonical_win_folder(folder);
+    std::wstring wpath = canon_folder.wstring();
+
     {
         std::lock_guard<std::mutex> lk(ac_cache().mutex);
         if (!cache_key.empty() && ac_cache().granted_keys.count(cache_key) > 0) {
@@ -383,7 +410,6 @@ bool apply_folder_ace_to_sid(const std::filesystem::path& folder, PSID sid,
         }
     }
 
-    std::wstring wpath = folder.wstring();
     PACL old_dacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
     DWORD rc = GetNamedSecurityInfoW(
@@ -400,21 +426,65 @@ bool apply_folder_ace_to_sid(const std::filesystem::path& folder, PSID sid,
         return false;
     }
 
-    EXPLICIT_ACCESS_W ea{};
-    ea.grfAccessPermissions = perms;
-    ea.grfAccessMode = access_mode;
-    ea.grfInheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
-    ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
-    ea.Trustee.pMultipleTrustee = nullptr;
-    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
-    ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
+    ACL_SIZE_INFORMATION asi{};
+    if (old_dacl) {
+        GetAclInformation(old_dacl, &asi, sizeof(asi), AclSizeInformation);
+    }
 
-    PACL new_dacl = nullptr;
-    rc = SetEntriesInAclW(1, &ea, old_dacl, &new_dacl);
-    if (rc != ERROR_SUCCESS || !new_dacl) {
+    DWORD sid_len = GetLengthSid(sid);
+    DWORD extra_ace_sz = static_cast<DWORD>(std::max(sizeof(ACCESS_ALLOWED_ACE), sizeof(ACCESS_DENIED_ACE))) + sid_len + 16u;
+    DWORD new_acl_sz = static_cast<DWORD>(sizeof(ACL)) + asi.AclBytesInUse + extra_ace_sz + 64u;
+    std::vector<BYTE> acl_buf(new_acl_sz, 0);
+    PACL new_dacl = reinterpret_cast<PACL>(acl_buf.data());
+
+    if (!InitializeAcl(new_dacl, new_acl_sz, ACL_REVISION)) {
         if (sd) LocalFree(sd);
-        err_out = "SetEntriesInAclW failed (error " + std::to_string(rc) + ")";
+        err_out = "InitializeAcl failed (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+
+    bool ok_build = true;
+    const BYTE inh = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+
+    // 1. Place explicit DENY ACE at index 0 so Windows SeAccessCheck immediately denies before any inherited ALLOW!
+    if (access_mode == DENY_ACCESS) {
+        if (!AddAccessDeniedAceEx(new_dacl, ACL_REVISION, inh, perms, sid)) {
+            ok_build = false;
+            err_out = "AddAccessDeniedAceEx failed (error " + std::to_string(GetLastError()) + ")";
+        }
+    }
+
+    // 2. Copy all existing explicit (non-inherited) ACEs, skipping prior ACEs for `sid` (or matching type on DENY)
+    if (ok_build && old_dacl) {
+        for (DWORD i = 0; i < asi.AceCount; ++i) {
+            LPVOID ace_ptr = nullptr;
+            if (!GetAce(old_dacl, i, &ace_ptr) || !ace_ptr) continue;
+            auto* hdr = reinterpret_cast<PACE_HEADER>(ace_ptr);
+            if ((hdr->AceFlags & INHERITED_ACE) != 0) continue;  // Windows automatically re-appends inherited ACEs
+            PSID existing_sid = ace_sid_ptr(hdr);
+            if (existing_sid && EqualSid(existing_sid, sid)) {
+                if (access_mode == REVOKE_ACCESS) continue;
+                if (access_mode == GRANT_ACCESS && hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) continue;
+                if (access_mode == DENY_ACCESS && hdr->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+            }
+            if (!AddAce(new_dacl, ACL_REVISION, MAXDWORD, ace_ptr, hdr->AceSize)) {
+                ok_build = false;
+                err_out = "AddAce failed (error " + std::to_string(GetLastError()) + ")";
+                break;
+            }
+        }
+    }
+
+    // 3. Append explicit ALLOW ACE for GRANT_ACCESS
+    if (ok_build && access_mode == GRANT_ACCESS) {
+        if (!AddAccessAllowedAceEx(new_dacl, ACL_REVISION, inh, perms, sid)) {
+            ok_build = false;
+            err_out = "AddAccessAllowedAceEx failed (error " + std::to_string(GetLastError()) + ")";
+        }
+    }
+
+    if (!ok_build) {
+        if (sd) LocalFree(sd);
         return false;
     }
 
@@ -427,7 +497,6 @@ bool apply_folder_ace_to_sid(const std::filesystem::path& folder, PSID sid,
         new_dacl,
         nullptr);
 
-    LocalFree(new_dacl);
     if (sd) LocalFree(sd);
 
     if (rc != ERROR_SUCCESS) {
@@ -451,23 +520,25 @@ bool grant_folder_acl_to_sid(const std::filesystem::path& folder, PSID sid, bool
     DWORD perms = read_only
                       ? (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
                       : (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE);
-    std::wstring cache_key = cache_prefix + L"|" + (read_only ? L"RO|" : L"RW|") + folder.wstring();
+    std::wstring cache_key = cache_prefix + L"|" + (read_only ? L"RO|" : L"RW|") + canonical_win_folder(folder).wstring();
     return apply_folder_ace_to_sid(folder, sid, GRANT_ACCESS, perms, cache_key, err_out);
 }
 
-void protect_git_hooks_dir_for_sid(const std::filesystem::path& workspace_root, PSID sid,
-                                   const std::wstring& cache_prefix) {
-    if (workspace_root.empty() || !sid) return;
+bool protect_git_hooks_dir_for_sid(const std::filesystem::path& workspace_root, PSID sid,
+                                   const std::wstring& cache_prefix, std::string* err_out = nullptr) {
+    if (workspace_root.empty() || !sid) return false;
     std::filesystem::path hooks_dir = workspace_root / ".git" / "hooks";
     std::error_code ec;
     if (!std::filesystem::exists(hooks_dir, ec) || !std::filesystem::is_directory(hooks_dir, ec)) {
-        return;
+        return true;
     }
     DWORD deny_perms = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
-                       FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER;
-    std::wstring ckey = cache_prefix + L"|DENY_HOOKS|" + hooks_dir.wstring();
-    std::string ignore_err;
-    apply_folder_ace_to_sid(hooks_dir, sid, DENY_ACCESS, deny_perms, ckey, ignore_err);
+                       FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER;
+    std::wstring ckey = cache_prefix + L"|DENY_HOOKS|" + canonical_win_folder(hooks_dir).wstring();
+    std::string local_err;
+    bool ok = apply_folder_ace_to_sid(hooks_dir, sid, DENY_ACCESS, deny_perms, ckey, local_err);
+    if (err_out && !ok) *err_out = local_err;
+    return ok;
 }
 
 bool set_folder_mandatory_label(const std::filesystem::path& folder, bool low_label) {
@@ -475,7 +546,7 @@ bool set_folder_mandatory_label(const std::filesystem::path& folder, bool low_la
     std::error_code ec;
     if (!std::filesystem::exists(folder, ec) || !std::filesystem::is_directory(folder, ec)) return false;
 
-    std::wstring wpath = folder.wstring();
+    std::wstring wpath = canonical_win_folder(folder).wstring();
     if (low_label) {
         std::lock_guard<std::mutex> lk(ac_cache().mutex);
         if (ac_cache().low_label_folders.count(wpath) > 0) return true;
@@ -1414,41 +1485,56 @@ bool is_sensitive_env_key(std::string_view key, bool preserve_github) {
 }
 
 bool is_direct_git_or_gh_command(std::string_view command) {
-    // Trim leading/trailing whitespace
-    size_t b = 0;
-    while (b < command.size() && (command[b] == ' ' || command[b] == '\t')) ++b;
-    size_t e = command.size();
-    while (e > b && (command[e - 1] == ' ' || command[e - 1] == '\t')) --e;
-    if (b >= e) return false;
-
-    std::string_view trimmed = command.substr(b, e - b);
-    std::string lower = to_lower_ascii(trimmed);
-    bool is_git_prefix =
-        (lower == "git" || starts_with(lower, "git ") || starts_with(lower, "git.exe ") || lower == "git.exe" ||
-         lower == "gh" || starts_with(lower, "gh ") || starts_with(lower, "gh.exe ") || lower == "gh.exe");
-    if (!is_git_prefix) return false;
-
-    // Strictly reject ANY shell chaining, subshell, piping, redirection, or newline outside quotes!
-    // This prevents `git status && curl evil.com` or `curl evil.com && git status` from escaping AppContainer!
+    // Allow either a single pure git/gh invocation OR an &&-chain where EVERY segment is strictly a pure git/gh command
+    // (e.g. `git init && git config user.email ... && git config user.name ...`), while STRICTLY rejecting any non-git/gh
+    // segment (`curl evil.com && git status`, `git status && curl evil.com`) and rejecting `;`, `|`, `||`, single `&`,
+    // redirections `>`, `<`, subshells `$(`, backticks, `^`, and newlines!
+    std::vector<std::string_view> segments;
     bool in_single = false;
     bool in_double = false;
-    for (size_t i = 0; i < trimmed.size(); ++i) {
-        char c = trimmed[i];
+    size_t seg_start = 0;
+    for (size_t i = 0; i < command.size(); ++i) {
+        char c = command[i];
         if (c == '\n' || c == '\r' || c == '\0') return false;
-        if (c == '\\' && in_double && i + 1 < trimmed.size()) {
+        if (c == '\\' && in_double && i + 1 < command.size()) {
             ++i;
             continue;
         }
         if (c == '\'' && !in_double) { in_single = !in_single; continue; }
         if (c == '"' && !in_single) { in_double = !in_double; continue; }
         if (!in_single) {
-            if (c == '`' || (c == '$' && i + 1 < trimmed.size() && trimmed[i + 1] == '(')) return false;
+            if (c == '`' || (c == '$' && i + 1 < command.size() && command[i + 1] == '(')) return false;
         }
         if (!in_single && !in_double) {
-            if (c == '&' || c == '|' || c == ';' || c == '>' || c == '<' || c == '^') return false;
+            if (c == '|' || c == ';' || c == '>' || c == '<' || c == '^') return false;
+            if (c == '&') {
+                if (i + 1 < command.size() && command[i + 1] == '&') {
+                    segments.push_back(command.substr(seg_start, i - seg_start));
+                    i += 1;  // skip second '&'
+                    seg_start = i + 1;
+                    continue;
+                }
+                return false;  // single '&' rejected
+            }
         }
     }
-    return !in_single && !in_double;
+    if (in_single || in_double) return false;
+    segments.push_back(command.substr(seg_start));
+    if (segments.empty()) return false;
+
+    for (std::string_view seg : segments) {
+        size_t b = 0;
+        while (b < seg.size() && (seg[b] == ' ' || seg[b] == '\t')) ++b;
+        size_t e = seg.size();
+        while (e > b && (seg[e - 1] == ' ' || seg[e - 1] == '\t')) --e;
+        if (b >= e) return false;
+        std::string lower = to_lower_ascii(seg.substr(b, e - b));
+        bool ok_seg =
+            (lower == "git" || starts_with(lower, "git ") || starts_with(lower, "git.exe ") || lower == "git.exe" ||
+             lower == "gh" || starts_with(lower, "gh ") || starts_with(lower, "gh.exe ") || lower == "gh.exe");
+        if (!ok_seg) return false;
+    }
+    return true;
 }
 
 std::string redact_secrets(std::string_view text) {
@@ -1680,9 +1766,7 @@ int revoke_sandbox_acls(const std::filesystem::path& optional_folder,
 #ifdef _WIN32
     std::wstring target_w;
     if (!optional_folder.empty()) {
-        std::error_code ec;
-        auto canon = std::filesystem::weakly_canonical(optional_folder, ec);
-        target_w = (ec ? optional_folder.lexically_normal() : canon).wstring();
+        target_w = canonical_win_folder(optional_folder).wstring();
     }
 
     std::vector<TrackedFolderAcl> to_revoke;
@@ -2134,8 +2218,8 @@ SandboxSelfTestReport run_os_sandbox_selftest(const std::filesystem::path& works
         rep.checks.push_back({
             "Git Hooks Write-Deny Protection",
             !planted,
-            !planted ? "Blocked planting .git/hooks/pre-commit via NTFS DENY ACE"
-                     : "Warning: .git/hooks write was not blocked"
+            !planted ? ("Blocked planting .git/hooks/pre-commit via NTFS DENY ACE (" + r.backend + ", exit=" + std::to_string(r.exit_code) + ")")
+                     : ("Warning: .git/hooks write not blocked (backend=" + r.backend + ", exit=" + std::to_string(r.exit_code) + ")")
         });
     }
 
