@@ -31,7 +31,56 @@ public partial class MainWindow : Window
 
         SourceInitialized += (_, _) => ThemeHelper.ApplyDarkTitleBar(this);
         Loaded += MainWindow_Loaded;
+        PreviewKeyDown += MainWindow_PreviewKeyDown;
         Closed += (_, _) => { if (_ownsBridge) _vm.Dispose(); };
+    }
+
+    private async void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        var mods = Keyboard.Modifiers;
+        if (e.Key == Key.Escape && _vm.IsStreaming)
+        {
+            e.Handled = true;
+            await _vm.CancelTurnAsync();
+            return;
+        }
+        if (mods == ModifierKeys.Control)
+        {
+            if (e.Key == Key.N)
+            {
+                e.Handled = true;
+                _vm.StartNewConversation();
+            }
+            else if (e.Key == Key.O)
+            {
+                e.Handled = true;
+                BtnOpenFolder_Click(this, new RoutedEventArgs());
+            }
+            else if (e.Key == Key.L)
+            {
+                e.Handled = true;
+                TxtPrompt.Focus();
+            }
+            else if (e.Key == Key.S && _vm.EditorDirty)
+            {
+                e.Handled = true;
+                await _vm.SaveEditorFileAsync();
+            }
+        }
+        else if (mods == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            if (e.Key == Key.B)
+            {
+                e.Handled = true;
+                BtnToggleWorkbench_Click(this, new RoutedEventArgs());
+            }
+            else if (e.Key == Key.D)
+            {
+                e.Handled = true;
+                WorkbenchTabs.SelectedIndex = 5;
+                await _vm.RefreshMcpDiagnosticsAsync();
+            }
+        }
     }
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -404,5 +453,30 @@ public partial class MainWindow : Window
     private void BtnClearTerm_Click(object sender, RoutedEventArgs e)
     {
         _vm.TerminalOutput = "";
+    }
+
+    private async void ChkSecurityOpt_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.SaveSecurityOptionsAsync();
+    }
+
+    private async void BtnRunSandboxTest_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RunSandboxSelfTestAsync();
+    }
+
+    private async void BtnRevokeAcls_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RevokeSandboxAclsAsync();
+    }
+
+    private async void BtnRefreshAudit_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RefreshAuditLogAsync();
+    }
+
+    private async void BtnRefreshGitDiff_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RefreshGitDiffAsync();
     }
 }

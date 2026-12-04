@@ -11,9 +11,9 @@
     <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
     <ApplicationIcon>..\..\resources\dustcode.ico</ApplicationIcon>
     <ApplicationManifest>..\..\resources\dustcode.manifest</ApplicationManifest>
-    <Version>2.4.0</Version>
-    <AssemblyVersion>2.4.0.0</AssemblyVersion>
-    <FileVersion>2.4.0.0</FileVersion>
+    <Version>2.5.0</Version>
+    <AssemblyVersion>2.5.0.0</AssemblyVersion>
+    <FileVersion>2.5.0.0</FileVersion>
     <Product>DustCode Desktop</Product>
     <Company>DustCode</Company>
     <Description>DustCode Desktop - Native C++20 and C# Coding Agent for Dust.tt</Description>

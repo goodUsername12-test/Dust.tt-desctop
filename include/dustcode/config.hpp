@@ -77,6 +77,8 @@ struct AppConfig {
     std::string custom_system_instructions;
     bool auto_load_project_instructions = true;
     GitHubAutomationConfig github_automation;
+    bool redact_secrets = true;
+    bool protect_git_internals = true;
     int max_tool_rounds = 25;
     int command_timeout_sec = 60;
     bool allow_outside_workspace = false;

@@ -17,9 +17,19 @@ std::string timestamp_hms() {
 #else
     localtime_r(&tt, &tm_val);
 #endif
-    char buf[16];
+    char buf[32];
     std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec);
     return std::string(buf);
+}
+
+bool is_retryable_mcp_post_error(const DustApiResult& r) {
+    if (r.ok) return false;
+    if (r.status_code == 0 || r.status_code == 429 ||
+        r.status_code == 500 || r.status_code == 502 ||
+        r.status_code == 503 || r.status_code == 504) {
+        return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -35,6 +45,8 @@ Json McpDiagnostics::to_json() const {
     j.set("initializeCount", initialize_count);
     j.set("toolsListCount", tools_list_count);
     j.set("toolCallCount", tool_call_count);
+    j.set("reconnectCount", reconnect_count);
+    j.set("resultRetryCount", result_retry_count);
     j.set("lastSseStatus", last_sse_status);
     j.set("lastResultStatus", last_result_status);
     j.set("lastError", last_error);
@@ -64,7 +76,7 @@ void McpBridge::set_status_callback(StatusCallback cb) {
 void McpBridge::record_event(const std::string& line) {
     std::string stamped = "[" + timestamp_hms() + "] " + line;
     std::lock_guard<std::mutex> lock(state_mutex_);
-    if (recent_events_.size() >= 100) {
+    if (recent_events_.size() >= 120) {
         recent_events_.erase(recent_events_.begin());
     }
     recent_events_.push_back(std::move(stamped));
@@ -90,6 +102,8 @@ void McpBridge::emit_status() {
         diag.initialize_count = initialize_count_;
         diag.tools_list_count = tools_list_count_;
         diag.tool_call_count = tool_call_count_;
+        diag.reconnect_count = reconnect_count_;
+        diag.result_retry_count = result_retry_count_;
         diag.last_sse_status = last_sse_status_;
         diag.last_result_status = last_result_status_;
         diag.last_error = last_error_;
@@ -115,6 +129,8 @@ McpDiagnostics McpBridge::diagnostics() const {
     diag.initialize_count = initialize_count_;
     diag.tools_list_count = tools_list_count_;
     diag.tool_call_count = tool_call_count_;
+    diag.reconnect_count = reconnect_count_;
+    diag.result_retry_count = result_retry_count_;
     diag.last_sse_status = last_sse_status_;
     diag.last_result_status = last_result_status_;
     diag.last_error = last_error_;
@@ -148,9 +164,12 @@ bool McpBridge::start(const std::string& server_name, int heartbeat_interval_sec
         initialize_count_ = 0;
         tools_list_count_ = 0;
         tool_call_count_ = 0;
+        reconnect_count_ = 0;
+        result_retry_count_ = 0;
         last_sse_status_ = 0;
         last_result_status_ = 0;
         last_heartbeat_tp_ = std::chrono::steady_clock::now();
+        last_heartbeat_sys_tp_ = std::chrono::system_clock::now();
     }
     sse_connected_.store(false);
     handshake_completed_.store(false);
@@ -193,13 +212,13 @@ void McpBridge::stop() {
     if (sse_thread_.joinable()) sse_thread_.join();
 
     {
-        std::vector<std::thread> to_join;
+        std::vector<std::unique_ptr<ToolWorker>> to_join;
         {
             std::lock_guard<std::mutex> lk(workers_mutex_);
             to_join.swap(tool_workers_);
         }
-        for (auto& t : to_join) {
-            if (t.joinable()) t.join();
+        for (auto& w : to_join) {
+            if (w && w->thread.joinable()) w->thread.join();
         }
     }
 
@@ -212,9 +231,10 @@ void McpBridge::stop() {
         server_id_.clear();
         state_ = "disconnected";
     }
+    handshake_completed_.store(false);
+    tools_listed_.store(false);
     emit_status();
 }
-
 
 bool McpBridge::ensure_ready_before_turn() {
     if (!running_.load(std::memory_order_relaxed)) return false;
@@ -222,15 +242,25 @@ bool McpBridge::ensure_ready_before_turn() {
     std::string sid;
     std::string sname;
     bool need_hb = false;
+    bool wake_detected = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         sid = server_id_;
         sname = server_name_.empty() ? "dustcode-desktop" : server_name_;
-        auto elapsed_sec = std::chrono::duration_cast<std::chrono::seconds>(
+        auto steady_sec = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - last_heartbeat_tp_).count();
-        if (sid.empty() || elapsed_sec >= 25 || !sse_connected_.load(std::memory_order_relaxed)) {
+        auto sys_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now() - last_heartbeat_sys_tp_).count();
+        if (sys_sec - steady_sec >= 60) {
+            wake_detected = true;
+        }
+        if (sid.empty() || steady_sec >= 25 || wake_detected || !sse_connected_.load(std::memory_order_relaxed)) {
             need_hb = true;
         }
+    }
+
+    if (wake_detected) {
+        log("[MCP] system sleep/wake jump detected; verifying MCP session before turn...");
     }
 
     if (need_hb && !sid.empty()) {
@@ -239,6 +269,10 @@ bool McpBridge::ensure_ready_before_turn() {
         if (!hb_failed) {
             std::lock_guard<std::mutex> lock(state_mutex_);
             last_heartbeat_tp_ = std::chrono::steady_clock::now();
+            last_heartbeat_sys_tp_ = std::chrono::system_clock::now();
+            if (wake_detected && active_stream_cancel_) {
+                active_stream_cancel_->store(true);
+            }
         } else {
             log("[MCP] pre-turn heartbeat expired (HTTP " + std::to_string(hb.status_code) + "); re-registering...");
             McpRegistration re_reg = api_.mcp_register(sname);
@@ -249,10 +283,14 @@ bool McpBridge::ensure_ready_before_turn() {
                     last_event_id_.clear();
                     state_ = "registered";
                     last_error_.clear();
+                    ++reconnect_count_;
                     last_heartbeat_tp_ = std::chrono::steady_clock::now();
+                    last_heartbeat_sys_tp_ = std::chrono::system_clock::now();
                     if (active_stream_cancel_) active_stream_cancel_->store(true);
                 }
                 sse_connected_.store(false);
+                handshake_completed_.store(false);
+                tools_listed_.store(false);
                 cv_.notify_all();
                 log("[MCP] pre-turn re-registered serverId=" + re_reg.server_id);
                 emit_status();
@@ -302,7 +340,7 @@ std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
         result.set("capabilities", std::move(caps));
         Json server_info = Json::object();
         server_info.set("name", "dustcode-desktop");
-        server_info.set("version", "2.4.0");
+        server_info.set("version", "2.5.0");
         result.set("serverInfo", std::move(server_info));
         result.set("instructions", tools_.build_mcp_server_instructions());
         resp.set("result", std::move(result));
@@ -385,11 +423,47 @@ std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
     return resp;
 }
 
+DustApiResult McpBridge::submit_result_with_retry(const std::string& sid, const Json& response,
+                                                  const std::string& rpc_method) {
+    static constexpr int kBackoffMs[] = {150, 400};
+    DustApiResult post;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (stop_flag_.load(std::memory_order_relaxed)) break;
+        post = api_.mcp_submit_result(sid, response);
+        if (post.ok || !is_retryable_mcp_post_error(post) || attempt == 2) {
+            break;
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            ++result_retry_count_;
+        }
+        log("[MCP] transient /mcp/results error for " + rpc_method +
+            " (HTTP " + std::to_string(post.status_code) + "), retrying in " +
+            std::to_string(kBackoffMs[attempt]) + "ms...");
+        std::unique_lock<std::mutex> lk(cv_mutex_);
+        cv_.wait_for(lk, std::chrono::milliseconds(kBackoffMs[attempt]), [this]() {
+            return stop_flag_.load(std::memory_order_relaxed);
+        });
+    }
+    return post;
+}
+
+void McpBridge::reap_finished_workers_locked() {
+    for (auto it = tool_workers_.begin(); it != tool_workers_.end();) {
+        if ((*it) && (*it)->finished.load(std::memory_order_acquire)) {
+            if ((*it)->thread.joinable()) (*it)->thread.join();
+            it = tool_workers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void McpBridge::dispatch_rpc_async(const std::string& sid, const Json& rpc) {
     std::string method = rpc.get("method").as_string_or("");
 
-    auto submit_and_track = [this, &sid](const std::string& rpc_method, const Json& response) {
-        DustApiResult post = api_.mcp_submit_result(sid, response);
+    auto submit_and_track = [this, sid](const std::string& rpc_method, const Json& response) {
+        DustApiResult post = submit_result_with_retry(sid, response, rpc_method);
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             last_result_status_ = post.status_code;
@@ -423,20 +497,25 @@ void McpBridge::dispatch_rpc_async(const std::string& sid, const Json& rpc) {
         return;
     }
 
-    // Run tools/call asynchronously so parallel file reads, edits awaiting UI approval,
-    // or long builds never stall the MCP SSE reader loop.
+    // Run tools/call asynchronously on non-blocking reaped workers so long builds or approval cards
+    // NEVER stall the MCP SSE reader loop!
     std::lock_guard<std::mutex> lk(workers_mutex_);
     if (stop_flag_.load(std::memory_order_relaxed)) return;
+    reap_finished_workers_locked();
+
+    // Only if 16 workers are simultaneously STILL running, join the oldest one to bound thread count.
     if (tool_workers_.size() >= 16) {
-        for (auto& t : tool_workers_) {
-            if (t.joinable()) t.join();
-        }
-        tool_workers_.clear();
+        auto oldest = std::move(tool_workers_.front());
+        tool_workers_.erase(tool_workers_.begin());
+        if (oldest && oldest->thread.joinable()) oldest->thread.join();
     }
-    tool_workers_.emplace_back([this, sid, rpc]() {
+
+    auto slot = std::make_unique<ToolWorker>();
+    ToolWorker* raw_slot = slot.get();
+    slot->thread = std::thread([this, sid, rpc, raw_slot]() {
         auto response = handle_jsonrpc(rpc);
         if (response.has_value() && !stop_flag_.load(std::memory_order_relaxed)) {
-            DustApiResult post = api_.mcp_submit_result(sid, *response);
+            DustApiResult post = submit_result_with_retry(sid, *response, "tools/call");
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 last_result_status_ = post.status_code;
@@ -456,7 +535,9 @@ void McpBridge::dispatch_rpc_async(const std::string& sid, const Json& rpc) {
             }
             emit_status();
         }
+        raw_slot->finished.store(true, std::memory_order_release);
     });
+    tool_workers_.push_back(std::move(slot));
 }
 
 void McpBridge::heartbeat_loop(int interval_sec) {
@@ -487,10 +568,14 @@ void McpBridge::heartbeat_loop(int interval_sec) {
                     last_event_id_.clear();
                     state_ = "registered";
                     last_error_.clear();
+                    ++reconnect_count_;
                     last_heartbeat_tp_ = std::chrono::steady_clock::now();
+                    last_heartbeat_sys_tp_ = std::chrono::system_clock::now();
                     if (active_stream_cancel_) active_stream_cancel_->store(true);
                 }
                 sse_connected_.store(false);
+                handshake_completed_.store(false);
+                tools_listed_.store(false);
                 cv_.notify_all();
                 log("[MCP] re-registered with serverId=" + re_reg.server_id);
                 emit_status();
@@ -498,6 +583,7 @@ void McpBridge::heartbeat_loop(int interval_sec) {
         } else {
             std::lock_guard<std::mutex> lock(state_mutex_);
             last_heartbeat_tp_ = std::chrono::steady_clock::now();
+            last_heartbeat_sys_tp_ = std::chrono::system_clock::now();
         }
     }
 }
@@ -530,6 +616,7 @@ void McpBridge::sse_loop() {
         } cancel_guard{state_mutex_, active_stream_cancel_};
 
         auto stream_start = std::chrono::steady_clock::now();
+        std::string initial_cursor = cursor;
         DustApiResult r = api_.mcp_stream_requests(
             sid,
             cursor,
@@ -537,7 +624,9 @@ void McpBridge::sse_loop() {
                 backoff_ms = 200;
                 if (!event_id.empty()) {
                     std::lock_guard<std::mutex> lock(state_mutex_);
-                    last_event_id_ = event_id;
+                    if (server_id_ == sid) {
+                        last_event_id_ = event_id;
+                    }
                 }
                 const Json& rpc = (payload.is_object() && payload.contains("request") && payload.get("request").is_object())
                                       ? payload.get("request")
@@ -566,7 +655,10 @@ void McpBridge::sse_loop() {
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (r.status_code != 0) last_sse_status_ = r.status_code;
-            if (!cursor.empty() && server_id_ == sid) last_event_id_ = cursor;
+            // Only advance last_event_id_ if cursor actually moved forward on the SAME serverId
+            if (!cursor.empty() && cursor != initial_cursor && server_id_ == sid) {
+                last_event_id_ = cursor;
+            }
         }
 
         if (stop_flag_.load(std::memory_order_relaxed)) break;
@@ -575,8 +667,7 @@ void McpBridge::sse_loop() {
             continue;
         }
 
-        // Clean Dust SSE stream cycle ("data: done" or 45s keepalive rollover) -> reconnect immediately,
-        // matching dust-cli's CLIMcpTransport so we never miss Dust's 5s ClientSideRedisMCPTransport timeout.
+        // Clean Dust SSE stream cycle ("data: done" or 45s keepalive rollover) -> reconnect immediately
         if (r.ok && r.ended_with_done) {
             backoff_ms = 200;
             auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -599,7 +690,7 @@ void McpBridge::sse_loop() {
             log("[MCP] SSE error (HTTP " + std::to_string(r.status_code) + "): " + r.error);
             emit_status();
 
-            // Registration expired or rejected -> immediately re-register
+            // Registration expired or rejected -> immediately re-register and reset handshake state honestly!
             if (r.status_code == 403 || r.status_code == 404) {
                 std::string sname;
                 {
@@ -614,7 +705,12 @@ void McpBridge::sse_loop() {
                         last_event_id_.clear();
                         state_ = "registered";
                         last_error_.clear();
+                        ++reconnect_count_;
+                        last_heartbeat_tp_ = std::chrono::steady_clock::now();
+                        last_heartbeat_sys_tp_ = std::chrono::system_clock::now();
                     }
+                    handshake_completed_.store(false);
+                    tools_listed_.store(false);
                     log("[MCP] re-registered after HTTP " + std::to_string(r.status_code) +
                         " -> serverId=" + re_reg.server_id);
                     emit_status();

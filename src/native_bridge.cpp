@@ -114,7 +114,12 @@ struct DcHandle {
           session(api, tools) {
         tools.set_custom_instructions(cfg.custom_system_instructions);
         tools.set_auto_load_project_instructions(cfg.auto_load_project_instructions);
+        tools.set_redact_secrets(cfg.redact_secrets);
+        tools.set_protect_git_internals(cfg.protect_git_internals);
         tools.set_github_automation(cfg.github_automation);
+        if (!config_path.empty() && config_path.has_parent_path()) {
+            tools.set_audit_log_path(config_path.parent_path() / "audit.jsonl");
+        }
 
         api.set_token_refresh_callback([this](const AppConfig& updated) {
             std::lock_guard<std::mutex> lock(state_mutex);
@@ -187,6 +192,8 @@ struct DcHandle {
         ev.set("summary", req.summary);
         ev.set("preview", strip_ansi(req.preview_diff_or_cmd));
         ev.set("isMutating", req.is_mutating);
+        ev.set("riskLevel", req.risk_level);
+        ev.set("requiresExplicitConfirm", req.requires_explicit_confirm);
         emit_event(ev);
 
         std::unique_lock<std::mutex> lk(prompt_mutex);
@@ -316,6 +323,8 @@ struct DcHandle {
         }
         out.set("projectInstructionFiles", std::move(pfiles));
         out.set("githubAutomation", tools.github_automation().to_json());
+        out.set("redactSecrets", tools.redact_secrets_enabled());
+        out.set("protectGitInternals", tools.protect_git_internals_enabled());
         Json todos_arr = Json::array();
         for (const auto& t : tools.todos()) {
             Json to = Json::object();
@@ -351,6 +360,8 @@ struct DcHandle {
         st.set("initializeCount", d.initialize_count);
         st.set("toolsListCount", d.tools_list_count);
         st.set("toolCallCount", d.tool_call_count);
+        st.set("reconnectCount", d.reconnect_count);
+        st.set("resultRetryCount", d.result_retry_count);
         st.set("lastSseStatus", d.last_sse_status);
         st.set("lastResultStatus", d.last_result_status);
         st.set("lastError", d.last_error);
@@ -686,6 +697,77 @@ struct DcHandle {
             Json out = Json::object();
             out.set("ok", true);
             out.set("githubAutomation", gh.to_json());
+            return out;
+        }
+
+        if (cmd == "set_security_options") {
+            if (req.contains("redactSecrets")) {
+                tools.set_redact_secrets(req.get("redactSecrets").as_bool(true));
+            }
+            if (req.contains("protectGitInternals")) {
+                tools.set_protect_git_internals(req.get("protectGitInternals").as_bool(true));
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                cfg.redact_secrets = tools.redact_secrets_enabled();
+                cfg.protect_git_internals = tools.protect_git_internals_enabled();
+                save_config(cfg, config_path);
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("redactSecrets", tools.redact_secrets_enabled());
+            out.set("protectGitInternals", tools.protect_git_internals_enabled());
+            out.set("sandboxStatus", tools.describe_sandbox_status());
+            return out;
+        }
+
+        if (cmd == "run_sandbox_selftest") {
+            SandboxSelfTestReport rep = run_os_sandbox_selftest(tools.workspace_root());
+            Json out = rep.to_json();
+            out.set("sandboxStatus", tools.describe_sandbox_status());
+            return out;
+        }
+
+        if (cmd == "revoke_sandbox_acls") {
+            std::string diag;
+            std::filesystem::path target_p;
+            std::string raw_folder = req.get("folder").as_string_or("");
+            if (!raw_folder.empty()) target_p = std::filesystem::path(raw_folder);
+            int revoked = revoke_sandbox_acls(target_p, &diag);
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("revokedCount", revoked);
+            out.set("diagnostics", diag);
+            return out;
+        }
+
+        if (cmd == "get_audit_log") {
+            if (req.get("clear").as_bool(false)) {
+                tools.clear_audit_log();
+            }
+            size_t limit = static_cast<size_t>(std::clamp<int64_t>(req.get("limit").as_int(150), 1, 500));
+            Json out = Json::object();
+            out.set("ok", true);
+            Json arr = Json::array();
+            for (const auto& e : tools.audit_log(limit)) {
+                arr.push_back(e.to_json());
+            }
+            out.set("entries", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "local_git_diff") {
+            Json st_args = Json::object();
+            st_args.set("path", ".");
+            ToolExecutionResult st = tools.execute("git_status", st_args);
+            Json df_args = Json::object();
+            df_args.set("path", ".");
+            df_args.set("staged", req.get("staged").as_bool(false));
+            ToolExecutionResult df = tools.execute("git_diff", df_args);
+            Json out = Json::object();
+            out.set("ok", st.ok || df.ok);
+            out.set("status", st.output);
+            out.set("diff", df.output);
             return out;
         }
 
@@ -1708,7 +1790,7 @@ struct DcHandle {
 extern "C" {
 
 DUSTCODE_API const char* dc_version(void) {
-    return "2.4.0";
+    return "2.5.0";
 }
 
 DUSTCODE_API DcHandle* dc_create(const char* config_path_utf8, const char* workdir_utf8) {

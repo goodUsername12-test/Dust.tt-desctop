@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -24,6 +25,8 @@ struct McpDiagnostics {
     int initialize_count = 0;
     int tools_list_count = 0;
     int tool_call_count = 0;
+    int reconnect_count = 0;
+    int result_retry_count = 0;
     int last_sse_status = 0;
     int last_result_status = 0;
     std::string last_error;
@@ -66,9 +69,16 @@ public:
     std::optional<Json> handle_jsonrpc(const Json& request);
 
 private:
+    struct ToolWorker {
+        std::atomic<bool> finished{false};
+        std::thread thread;
+    };
+
     void heartbeat_loop(int interval_sec);
     void sse_loop();
     void dispatch_rpc_async(const std::string& sid, const Json& rpc);
+    DustApiResult submit_result_with_retry(const std::string& sid, const Json& response, const std::string& rpc_method);
+    void reap_finished_workers_locked();
     void log(const std::string& msg);
     void record_event(const std::string& line);
     void emit_status();
@@ -88,10 +98,13 @@ private:
     int initialize_count_ = 0;
     int tools_list_count_ = 0;
     int tool_call_count_ = 0;
+    int reconnect_count_ = 0;
+    int result_retry_count_ = 0;
     int last_sse_status_ = 0;
     int last_result_status_ = 0;
     std::vector<std::string> recent_events_;
     std::chrono::steady_clock::time_point last_heartbeat_tp_{};
+    std::chrono::system_clock::time_point last_heartbeat_sys_tp_{};
     std::atomic<bool>* active_stream_cancel_ = nullptr;
 
     std::atomic<bool> running_{false};
@@ -103,7 +116,7 @@ private:
     std::condition_variable cv_;
 
     std::mutex workers_mutex_;
-    std::vector<std::thread> tool_workers_;
+    std::vector<std::unique_ptr<ToolWorker>> tool_workers_;
 
     std::thread heartbeat_thread_;
     std::thread sse_thread_;

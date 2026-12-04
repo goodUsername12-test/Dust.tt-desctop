@@ -55,13 +55,13 @@ try {
     $verOut = & $isoExe --version 2>&1 | Out-String
     Write-Host $verOut.Trim()
     if ($LASTEXITCODE -ne 0) { throw "--version exited with $LASTEXITCODE" }
-    if ($verOut -notmatch "DustCode Desktop 2\.4\.0") { throw "Unexpected --version output: $verOut" }
-    if ($verOut -notmatch "Native C\+\+20 Core 2\.4\.0") { throw "Native C++20 core not loaded in --version: $verOut" }
+    if ($verOut -notmatch "DustCode Desktop 2\.5\.0") { throw "Unexpected --version output: $verOut" }
+    if ($verOut -notmatch "Native C\+\+20 Core 2\.5\.0") { throw "Native C++20 core not loaded in --version: $verOut" }
 
     Write-Host "--- Checking --help ---"
     $helpOut = & $isoExe --help 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { throw "--help exited with $LASTEXITCODE" }
-    if ($helpOut -notmatch "DustCode Desktop 2\.4\.0") { throw "Unexpected --help output: $helpOut" }
+    if ($helpOut -notmatch "DustCode Desktop 2\.5\.0") { throw "Unexpected --help output: $helpOut" }
 
     Write-Host "--- Running standalone --self-test ---"
     $selfOut = & $isoExe --self-test 2>&1 | Out-String

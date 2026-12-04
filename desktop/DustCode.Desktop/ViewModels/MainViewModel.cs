@@ -40,6 +40,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _resolvedReasoningText = "Reasoning: Default";
     private string _customSystemInstructions = "";
     private bool _autoLoadProjectInstructions = true;
+    private bool _redactSecrets = true;
+    private bool _protectGitInternals = true;
+    private string _sandboxSelfTestResult = "Click 'Run Sandbox Test' to verify live OS kernel isolation on this PC.";
+    private string _logFilterText = "";
+    private readonly List<string> _logLines = new();
     private bool _gitHubAutoEnabled;
     private bool _gitHubAutoRead;
     private bool _gitHubAutoIssues;
@@ -154,6 +159,36 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public string ResolvedReasoningText { get => _resolvedReasoningText; set => SetProperty(ref _resolvedReasoningText, value); }
     public string CustomSystemInstructions { get => _customSystemInstructions; set => SetProperty(ref _customSystemInstructions, value); }
     public bool AutoLoadProjectInstructions { get => _autoLoadProjectInstructions; set => SetProperty(ref _autoLoadProjectInstructions, value); }
+    public bool RedactSecrets { get => _redactSecrets; set => SetProperty(ref _redactSecrets, value); }
+    public bool ProtectGitInternals { get => _protectGitInternals; set => SetProperty(ref _protectGitInternals, value); }
+    public string SandboxSelfTestResult { get => _sandboxSelfTestResult; set => SetProperty(ref _sandboxSelfTestResult, value); }
+    public string LogFilterText
+    {
+        get => _logFilterText;
+        set
+        {
+            if (SetProperty(ref _logFilterText, value))
+            {
+                RaisePropertyChanged(nameof(FilteredLogsText));
+            }
+        }
+    }
+    public string FilteredLogsText
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(_logFilterText)) return _logsText;
+            var sb = new StringBuilder();
+            foreach (var l in _logLines)
+            {
+                if (l.Contains(_logFilterText, StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.AppendLine(l);
+                }
+            }
+            return sb.ToString();
+        }
+    }
     public bool GitHubAutoEnabled { get => _gitHubAutoEnabled; set => SetProperty(ref _gitHubAutoEnabled, value); }
     public bool GitHubAutoRead { get => _gitHubAutoRead; set => SetProperty(ref _gitHubAutoRead, value); }
     public bool GitHubAutoIssues { get => _gitHubAutoIssues; set => SetProperty(ref _gitHubAutoIssues, value); }
@@ -351,7 +386,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public async Task InitializeAsync()
     {
-        AppendLog($"DustCode Desktop 2.4.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
+        AppendLog($"DustCode Desktop 2.5.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
         await RefreshFromConfigAsync();
         await RefreshProjectTreeAsync();
     }
@@ -399,6 +434,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             CustomSystemInstructions = GetStr(cfg, "customSystemInstructions");
             AutoLoadProjectInstructions = GetBool(cfg, "autoLoadProjectInstructions", true);
+            RedactSecrets = GetBool(cfg, "redactSecrets", true);
+            ProtectGitInternals = GetBool(cfg, "protectGitInternals", true);
             PopulateProjectInstructionFiles(cfg);
 
             if (cfg.TryGetProperty("githubAutomation", out var ghObj) && ghObj.ValueKind == JsonValueKind.Object)
@@ -1279,6 +1316,98 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         await SaveGitHubAutomationAsync();
     }
 
+    public async Task SaveSecurityOptionsAsync()
+    {
+        JsonElement r = await _bridge.CallAsync(new
+        {
+            cmd = "set_security_options",
+            redactSecrets = RedactSecrets,
+            protectGitInternals = ProtectGitInternals,
+        });
+        if (GetBool(r, "ok"))
+        {
+            SandboxStatusText = GetStr(r, "sandboxStatus", SandboxStatusText);
+            StatusBarText = $"Security updated: Secret Redaction={(RedactSecrets ? "ON" : "OFF")}, .git Guard={(ProtectGitInternals ? "ON" : "OFF")}";
+            AppendLog(StatusBarText);
+        }
+    }
+
+    public async Task RunSandboxSelfTestAsync()
+    {
+        SandboxSelfTestResult = "Running live OS kernel sandbox probes...";
+        StatusBarText = "Running live OS sandbox self-test...";
+        JsonElement r = await _bridge.CallAsync(new { cmd = "run_sandbox_selftest" });
+        bool allOk = GetBool(r, "ok");
+        string backend = GetStr(r, "primaryBackend", "unknown");
+        var sb = new StringBuilder();
+        sb.AppendLine($"Verdict: {(allOk ? "PASS" : "CHECK WARNINGS")}  (Backend: {backend})");
+        if (r.TryGetProperty("checks", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var c in arr.EnumerateArray())
+            {
+                bool pass = GetBool(c, "passed");
+                sb.AppendLine($"  [{(pass ? "OK" : "FAIL")}] {GetStr(c, "name")}: {GetStr(c, "detail")}");
+            }
+        }
+        SandboxSelfTestResult = sb.ToString().TrimEnd();
+        StatusBarText = allOk ? $"OS Sandbox self-test PASSED ({backend})" : "OS Sandbox self-test reported warnings (see Settings)";
+        AppendLog("[Sandbox Self-Test]\n" + SandboxSelfTestResult);
+    }
+
+    public async Task RevokeSandboxAclsAsync()
+    {
+        JsonElement r = await _bridge.CallAsync(new { cmd = "revoke_sandbox_acls" });
+        int count = r.TryGetProperty("revokedCount", out var rc) && rc.TryGetInt32(out var iv) ? iv : 0;
+        string diag = GetStr(r, "diagnostics");
+        StatusBarText = $"Revoked {count} DustCode sandbox ACL/label entries." + (string.IsNullOrEmpty(diag) ? "" : $" ({diag})");
+        AppendLog(StatusBarText);
+    }
+
+    public async Task RefreshAuditLogAsync()
+    {
+        JsonElement r = await _bridge.CallAsync(new { cmd = "get_audit_log", limit = 100 });
+        if (!GetBool(r, "ok")) return;
+        var sb = new StringBuilder();
+        sb.AppendLine("=== Security & Tool Audit Trail (latest entries) ===");
+        if (r.TryGetProperty("entries", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            int n = 0;
+            foreach (var e in arr.EnumerateArray())
+            {
+                string ts = GetStr(e, "timestamp");
+                string tn = GetStr(e, "toolName");
+                string dec = GetStr(e, "decision");
+                string risk = GetStr(e, "riskLevel", "safe");
+                string pol = GetStr(e, "sandboxPolicy");
+                string sum = GetStr(e, "summary");
+                long ms = GetLong(e, "durationMs");
+                sb.AppendLine($"  {ts} | {tn} [{dec}/{risk}] ({pol}, {ms}ms) {sum}");
+                n++;
+            }
+            if (n == 0) sb.AppendLine("  (no local tool executions recorded yet)");
+        }
+        AppendLog(sb.ToString().TrimEnd());
+        StatusBarText = "Security audit trail loaded into Logs.";
+    }
+
+    public async Task RefreshGitDiffAsync()
+    {
+        StatusBarText = "Refreshing workspace Git diff...";
+        JsonElement r = await _bridge.CallAsync(new { cmd = "local_git_diff", staged = false });
+        string st = GetStr(r, "status");
+        string df = GetStr(r, "diff");
+        string combined = $"# Git Status\n{st}\n\n# Unstaged Diff\n{df}";
+        var rec = new DiffRecord
+        {
+            Source = "Git Workspace Diff",
+            DiffText = combined,
+            EditedPath = "",
+        };
+        SessionDiffs.Insert(0, rec);
+        SelectedDiff = rec;
+        StatusBarText = "Workspace Git diff refreshed.";
+    }
+
     public async Task ClearPlanTodosAsync()
     {
         await _bridge.CallAsync(new { cmd = "clear_plan_todos" });
@@ -1898,6 +2027,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     Title = $"Allow local tool: {GetStr(ev, "toolName")}",
                     Subtitle = GetStr(ev, "summary"),
                     Preview = GetStr(ev, "preview"),
+                    RiskLevel = GetStr(ev, "riskLevel", "safe"),
+                    RequiresExplicitConfirm = GetBool(ev, "requiresExplicitConfirm"),
                 });
                 MessagesUpdated?.Invoke();
                 break;
@@ -2030,7 +2161,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public void AppendLog(string line)
     {
         if (string.IsNullOrWhiteSpace(line)) return;
-        string entry = $"[{DateTime.Now:HH:mm:ss}] {line}\n";
+        string stamped = $"[{DateTime.Now:HH:mm:ss}] {line}";
+        _logLines.Add(stamped);
+        if (_logLines.Count > 600)
+        {
+            _logLines.RemoveRange(0, _logLines.Count - 400);
+        }
+        string entry = stamped + "\n";
         if (LogsText.Length > 25000)
         {
             LogsText = LogsText[^15000..] + entry;
@@ -2039,6 +2176,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             LogsText += entry;
         }
+        RaisePropertyChanged(nameof(FilteredLogsText));
     }
 
     public void OpenDustInBrowser()

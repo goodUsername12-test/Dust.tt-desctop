@@ -47,7 +47,7 @@ public static class SelfTestRunner
         // 1. Verify bundled C++20 native DLL loads cleanly (even when dustcode.exe is copied alone to an empty folder!)
         string nativeVer = NativeBridge.GetVersion();
         Console.WriteLine($"Native C++20 Core version: {nativeVer}");
-        Check(nativeVer == "2.4.0", "Native C++20 core version == 2.4.0");
+        Check(nativeVer == "2.5.0", "Native C++20 core version == 2.5.0");
 
         // 2. Verify Dust model catalog completeness
         var models = DustModelCatalog.CreateDefaultModels();
@@ -393,7 +393,7 @@ public static class SelfTestRunner
             bool listOk = mcpListResult.Task.Wait(TimeSpan.FromSeconds(5));
             bool callOk = mcpCallResult.Task.Wait(TimeSpan.FromSeconds(5));
             Check(initOk && mcpInitResult.Task.Result.Contains("2025-03-26"), "Open-stream WinHTTP MCP initialize completed without 8KB blocking");
-            Check(listOk && mcpListResult.Task.Result.Contains("list_dir") && mcpListResult.Task.Result.Contains("apply_patch") && mcpListResult.Task.Result.Contains("git_status") && mcpListResult.Task.Result.Contains("todo_write") && mcpListResult.Task.Result.Contains("github_cli"), "Open-stream WinHTTP MCP tools/list delivered all 24 Claude Code/Codex local tools");
+            Check(listOk && mcpListResult.Task.Result.Contains("list_dir") && mcpListResult.Task.Result.Contains("apply_patch") && mcpListResult.Task.Result.Contains("read_multiple_files") && mcpListResult.Task.Result.Contains("find_symbol") && mcpListResult.Task.Result.Contains("git_branch") && mcpListResult.Task.Result.Contains("revert_file") && mcpListResult.Task.Result.Contains("todo_write") && mcpListResult.Task.Result.Contains("github_cli"), "Open-stream WinHTTP MCP tools/list delivered all 28 Claude Code/Codex local tools");
             Check(callOk && mcpCallResult.Task.Result.Contains("hello.txt"), "Open-stream WinHTTP MCP tools/call(list_dir) returned real local Windows file hello.txt");
 
             JsonElement rDiag = default;
@@ -421,6 +421,14 @@ public static class SelfTestRunner
             Check(rBg.GetProperty("ok").GetBoolean(), "list_background_jobs responds ok");
             var rTodos = bridge.CallSync(new { cmd = "get_plan_todos" });
             Check(rTodos.GetProperty("ok").GetBoolean(), "get_plan_todos responds ok");
+            var rSec = bridge.CallSync(new { cmd = "set_security_options", redactSecrets = true, protectGitInternals = true });
+            Check(rSec.GetProperty("ok").GetBoolean() && rSec.GetProperty("redactSecrets").GetBoolean(), "set_security_options persists security hardening");
+            var rSbProbe = bridge.CallSync(new { cmd = "run_sandbox_selftest" });
+            Check(rSbProbe.GetProperty("ok").GetBoolean() && rSbProbe.GetProperty("checks").GetArrayLength() >= 7, "Live Windows Fortress OS Sandbox self-test passed all kernel probes");
+            var rAud = bridge.CallSync(new { cmd = "get_audit_log", limit = 50 });
+            Check(rAud.GetProperty("ok").GetBoolean() && rAud.GetProperty("entries").GetArrayLength() >= 1, "get_audit_log returns security audit entries");
+            var rRevAcl = bridge.CallSync(new { cmd = "revoke_sandbox_acls" });
+            Check(rRevAcl.GetProperty("ok").GetBoolean(), "revoke_sandbox_acls succeeds");
 
             // 4. Verify WPF XAML resources, App, MainViewModel, MainWindow, and LoginDialog instantiate without any XAML/binding exceptions!
             try

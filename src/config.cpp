@@ -490,6 +490,8 @@ AppConfig load_config(const std::filesystem::path& path) {
     if (j.get("github_automation").is_object()) {
         cfg.github_automation = GitHubAutomationConfig::from_json(j.get("github_automation"));
     }
+    cfg.redact_secrets = j.get("redact_secrets").as_bool(true);
+    cfg.protect_git_internals = j.get("protect_git_internals").as_bool(true);
     return cfg;
 }
 
@@ -538,6 +540,8 @@ bool save_config(const AppConfig& cfg, const std::filesystem::path& path, std::s
     }
     j.set("auto_load_project_instructions", cfg.auto_load_project_instructions);
     j.set("github_automation", cfg.github_automation.to_json());
+    j.set("redact_secrets", cfg.redact_secrets);
+    j.set("protect_git_internals", cfg.protect_git_internals);
     j.set("max_tool_rounds", cfg.max_tool_rounds);
     j.set("command_timeout_sec", cfg.command_timeout_sec);
     j.set("allow_outside_workspace", cfg.allow_outside_workspace);

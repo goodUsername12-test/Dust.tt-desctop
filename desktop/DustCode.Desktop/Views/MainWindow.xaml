@@ -644,6 +644,7 @@
                                 </ListBox.ItemTemplate>
                             </ListBox>
                             <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,6">
+                                <Button Content="Refresh Git Diff" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="10,4" Margin="0,0,6,0" Click="BtnRefreshGitDiff_Click" />
                                 <Button Content="Revert Selected File" Style="{StaticResource DangerButton}" FontSize="11" Padding="10,4" Margin="0,0,6,0" Click="BtnRevertDiff_Click" />
                                 <Button Content="Copy Diff" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="10,4" Click="BtnCopyDiff_Click" />
                             </StackPanel>
@@ -756,10 +757,22 @@
                                         <TextBlock Text="Extra Allowed Folders (accessible in Workspace Sandbox):" FontSize="10.5" Foreground="{StaticResource TextMuted}" Margin="0,0,0,4" />
                                         <ListBox ItemsSource="{Binding AllowedFolders}" SelectedItem="{Binding SelectedAllowedFolder}"
                                                  Style="{StaticResource DarkListBox}" Height="66" Margin="0,0,0,6" />
-                                        <StackPanel Orientation="Horizontal">
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
                                             <Button Content="+ Add Folder" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,3" Margin="0,0,6,0" Click="BtnAddAllowedFolder_Click" />
-                                            <Button Content="Remove" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,3" Click="BtnRemoveAllowedFolder_Click" />
+                                            <Button Content="Remove" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,3" Margin="0,0,6,0" Click="BtnRemoveAllowedFolder_Click" />
+                                            <Button Content="Reset ACLs" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,3" Click="BtnRevokeAcls_Click" ToolTip="Revoke tracked DustCode sandbox NTFS ACEs" />
                                         </StackPanel>
+                                        <CheckBox Content="Redact API keys &amp; secrets in tool outputs (Recommended)"
+                                                  IsChecked="{Binding RedactSecrets}"
+                                                  Foreground="{StaticResource TextSecondary}" FontSize="10.5" Margin="0,2,0,3" Click="ChkSecurityOpt_Click" />
+                                        <CheckBox Content="Protect .git/hooks &amp; .git/config from silent mutation"
+                                                  IsChecked="{Binding ProtectGitInternals}"
+                                                  Foreground="{StaticResource TextSecondary}" FontSize="10.5" Margin="0,0,0,6" Click="ChkSecurityOpt_Click" />
+                                        <Button Content="Run Live OS Sandbox Self-Test" Style="{StaticResource PrimaryButton}" FontSize="10.5" Padding="8,4" Margin="0,0,0,4" Click="BtnRunSandboxTest_Click" />
+                                        <TextBox Text="{Binding SandboxSelfTestResult, Mode=OneWay}" IsReadOnly="True"
+                                                 Style="{StaticResource DarkTextBox}" FontFamily="Consolas" FontSize="9.5"
+                                                 Background="#090C11" Foreground="{StaticResource TextSecondary}"
+                                                 TextWrapping="Wrap" MaxHeight="110" VerticalScrollBarVisibility="Auto" />
                                     </StackPanel>
                                 </Border>
 
@@ -818,19 +831,24 @@
                         </ScrollViewer>
                     </TabItem>
 
-                    <!-- Workbench Tab 6: Native Core & MCP Logs -->
+                    <!-- Workbench Tab 6: Native Core & MCP Logs + Security Audit -->
                     <TabItem Header="Logs">
                         <Grid Margin="0,8,0,0">
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                                 <RowDefinition Height="*" />
                             </Grid.RowDefinitions>
-                            <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,6">
-                                <Button Content="MCP Diagnostics" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="8,4" Margin="0,0,6,0" Click="BtnRefreshDiagnostics_Click" />
-                                <Button Content="Copy Diagnostics" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="8,4" Margin="0,0,6,0" Click="BtnCopyDiagnostics_Click" />
-                                <Button Content="Copy Logs" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="8,4" Click="BtnCopyLogs_Click" />
-                            </StackPanel>
-                            <TextBox Grid.Row="1" Text="{Binding LogsText, Mode=OneWay}" IsReadOnly="True"
+                            <WrapPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,6">
+                                <Button Content="MCP Diagnostics" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,4" Margin="0,0,6,4" Click="BtnRefreshDiagnostics_Click" />
+                                <Button Content="Security Audit" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,4" Margin="0,0,6,4" Click="BtnRefreshAudit_Click" />
+                                <Button Content="Copy Diagnostics" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,4" Margin="0,0,6,4" Click="BtnCopyDiagnostics_Click" />
+                                <Button Content="Copy Logs" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,4" Margin="0,0,0,4" Click="BtnCopyLogs_Click" />
+                            </WrapPanel>
+                            <TextBox Grid.Row="1" Text="{Binding LogFilterText, UpdateSourceTrigger=PropertyChanged}"
+                                     Style="{StaticResource DarkTextBox}" FontSize="11" Margin="0,0,0,6"
+                                     ToolTip="Filter logs &amp; security audit entries live" />
+                            <TextBox Grid.Row="2" Text="{Binding FilteredLogsText, Mode=OneWay}" IsReadOnly="True"
                                      Style="{StaticResource DarkTextBox}" FontFamily="Consolas" FontSize="11"
                                      Background="#090C11" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"
                                      VerticalScrollBarVisibility="Auto" />

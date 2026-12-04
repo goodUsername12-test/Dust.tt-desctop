@@ -408,7 +408,59 @@ std::string join_lines_exact(const std::vector<std::string>& lines, bool trailin
     return oss.str();
 }
 
+std::string audit_timestamp_now() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_val{};
+#ifdef _WIN32
+    localtime_s(&tm_val, &tt);
+#else
+    localtime_r(&tt, &tm_val);
+#endif
+    char buf[80];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+                  tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
+                  tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec);
+    return std::string(buf);
+}
+
+bool is_reserved_win_device_component(std::string_view comp) {
+    std::string u;
+    for (char c : comp) {
+        if (c == '.' || c == ' ') break;
+        u.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+    }
+    if (u == "CON" || u == "PRN" || u == "AUX" || u == "NUL") return true;
+    if (u.size() == 4 && (u.rfind("COM", 0) == 0 || u.rfind("LPT", 0) == 0) &&
+        u[3] >= '1' && u[3] <= '9') {
+        return true;
+    }
+    return false;
+}
+
+bool should_redact_tool_output(std::string_view tool_name) {
+    return tool_name == "read_file" || tool_name == "read_multiple_files" ||
+           tool_name == "grep_search" || tool_name == "search_content" ||
+           tool_name == "find_symbol" || tool_name == "run_command" ||
+           tool_name == "get_background_output" || tool_name == "git_diff" ||
+           tool_name == "git_log" || tool_name == "github_cli";
+}
+
 }  // namespace
+
+Json AuditLogEntry::to_json() const {
+    Json j = Json::object();
+    j.set("timestamp", timestamp);
+    j.set("toolName", tool_name);
+    j.set("summary", summary);
+    j.set("sandboxPolicy", sandbox_policy);
+    j.set("sandboxBackend", sandbox_backend);
+    j.set("riskLevel", risk_level);
+    j.set("decision", decision);
+    j.set("ok", ok);
+    j.set("durationMs", duration_ms);
+    return j;
+}
 
 LocalToolExecutor::LocalToolExecutor(std::filesystem::path workspace_root,
                                      ApprovalMode approval_mode,
@@ -512,19 +564,31 @@ SandboxPolicy LocalToolExecutor::sandbox_policy() const {
 }
 
 void LocalToolExecutor::set_allowed_folders(std::vector<std::string> folders) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    allowed_folders_.clear();
-    for (const auto& f : folders) {
-        if (f.empty()) continue;
-        std::filesystem::path fp(expand_tilde_path(f));
-        std::error_code ec;
-        auto fc = std::filesystem::weakly_canonical(fp, ec);
-        allowed_folders_.push_back(ec ? fp.lexically_normal() : fc);
+    std::vector<std::filesystem::path> removed;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<std::filesystem::path> next_folders;
+        for (const auto& f : folders) {
+            if (f.empty()) continue;
+            std::filesystem::path fp(expand_tilde_path(f));
+            std::error_code ec;
+            auto fc = std::filesystem::weakly_canonical(fp, ec);
+            next_folders.push_back(ec ? fp.lexically_normal() : fc);
+        }
+        for (const auto& old_f : allowed_folders_) {
+            if (std::find(next_folders.begin(), next_folders.end(), old_f) == next_folders.end()) {
+                removed.push_back(old_f);
+            }
+        }
+        allowed_folders_ = std::move(next_folders);
+        if (!allowed_folders_.empty() && filesystem_scope_ == FilesystemScope::ProjectOnly) {
+            filesystem_scope_ = FilesystemScope::AllowedFolders;
+        } else if (allowed_folders_.empty() && filesystem_scope_ == FilesystemScope::AllowedFolders) {
+            filesystem_scope_ = FilesystemScope::ProjectOnly;
+        }
     }
-    if (!allowed_folders_.empty() && filesystem_scope_ == FilesystemScope::ProjectOnly) {
-        filesystem_scope_ = FilesystemScope::AllowedFolders;
-    } else if (allowed_folders_.empty() && filesystem_scope_ == FilesystemScope::AllowedFolders) {
-        filesystem_scope_ = FilesystemScope::ProjectOnly;
+    for (const auto& r : removed) {
+        revoke_sandbox_acls(r);
     }
 }
 
@@ -556,6 +620,26 @@ bool LocalToolExecutor::auto_load_project_instructions() const {
     return auto_load_project_instructions_;
 }
 
+void LocalToolExecutor::set_redact_secrets(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    redact_secrets_ = enabled;
+}
+
+bool LocalToolExecutor::redact_secrets_enabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return redact_secrets_;
+}
+
+void LocalToolExecutor::set_protect_git_internals(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    protect_git_internals_ = enabled;
+}
+
+bool LocalToolExecutor::protect_git_internals_enabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return protect_git_internals_;
+}
+
 void LocalToolExecutor::set_github_automation(GitHubAutomationConfig cfg) {
     std::lock_guard<std::mutex> lock(mutex_);
     github_automation_ = cfg;
@@ -564,6 +648,126 @@ void LocalToolExecutor::set_github_automation(GitHubAutomationConfig cfg) {
 GitHubAutomationConfig LocalToolExecutor::github_automation() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return github_automation_;
+}
+
+void LocalToolExecutor::set_audit_log_path(std::filesystem::path path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    audit_log_path_ = std::move(path);
+}
+
+std::vector<AuditLogEntry> LocalToolExecutor::audit_log(size_t max_entries) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (audit_entries_.size() <= max_entries) return audit_entries_;
+    return std::vector<AuditLogEntry>(audit_entries_.end() - static_cast<std::ptrdiff_t>(max_entries),
+                                      audit_entries_.end());
+}
+
+void LocalToolExecutor::clear_audit_log() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    audit_entries_.clear();
+}
+
+void LocalToolExecutor::record_audit(const AuditLogEntry& entry) {
+    std::filesystem::path log_file;
+    AuditLogEntry clean = entry;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (redact_secrets_) {
+            clean.summary = redact_secrets(clean.summary);
+        }
+        if (audit_entries_.size() >= 500) {
+            audit_entries_.erase(audit_entries_.begin());
+        }
+        audit_entries_.push_back(clean);
+        log_file = audit_log_path_;
+    }
+    if (!log_file.empty()) {
+        std::error_code ec;
+        if (log_file.has_parent_path()) std::filesystem::create_directories(log_file.parent_path(), ec);
+        std::ofstream ofs(log_file, std::ios::binary | std::ios::app);
+        if (ofs) {
+            ofs << clean.to_json().dump() << "\n";
+        }
+    }
+}
+
+void LocalToolExecutor::push_undo_snapshot(const std::filesystem::path& target,
+                                           const std::string& previous_content,
+                                           bool had_previous_file,
+                                           const std::string& source_tool) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (undo_history_.size() >= 60) {
+        undo_history_.erase(undo_history_.begin());
+    }
+    FileUndoSnapshot snap;
+    snap.path = target.string();
+    snap.previous_content = previous_content;
+    snap.had_previous_file = had_previous_file;
+    snap.timestamp = audit_timestamp_now();
+    snap.source_tool = source_tool;
+    undo_history_.push_back(std::move(snap));
+}
+
+std::vector<FileUndoSnapshot> LocalToolExecutor::file_undo_history() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return undo_history_;
+}
+
+bool LocalToolExecutor::revert_last_edit_for_path(const std::string& raw_path, std::string& message_out) {
+    std::filesystem::path target;
+    std::string err;
+    if (!resolve_safe_path(raw_path, target, err)) {
+        message_out = err;
+        return false;
+    }
+    std::string target_norm = to_lower_copy(normalize_slashes(target.string()));
+    FileUndoSnapshot snap;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = undo_history_.rbegin(); it != undo_history_.rend(); ++it) {
+            if (to_lower_copy(normalize_slashes(it->path)) == target_norm) {
+                snap = *it;
+                undo_history_.erase(std::next(it).base());
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        message_out = "No DustCode edit snapshot found in session history for " + target.string();
+        return false;
+    }
+    if (snap.had_previous_file) {
+        if (!write_file_atomic(target, snap.previous_content, err)) {
+            message_out = "Failed restoring previous snapshot: " + err;
+            return false;
+        }
+        message_out = "Reverted " + target.string() + " to snapshot before " + snap.source_tool + " (" + snap.timestamp + ")";
+        return true;
+    }
+    std::error_code ec;
+    std::filesystem::remove(target, ec);
+    if (ec) {
+        message_out = "Failed removing newly created file during revert: " + ec.message();
+        return false;
+    }
+    message_out = "Removed newly created file " + target.string() + " (reverted " + snap.source_tool + ")";
+    return true;
+}
+
+bool LocalToolExecutor::is_protected_git_path(const std::filesystem::path& path) {
+    std::vector<std::string> parts;
+    for (const auto& c : path) {
+        parts.push_back(to_lower_copy(c.string()));
+    }
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (parts[i] == ".git" && i + 1 < parts.size()) {
+            const std::string& next = parts[i + 1];
+            if (next == "hooks" || next == "config") return true;
+        }
+    }
+    return false;
 }
 
 void LocalToolExecutor::set_workspace_root(std::filesystem::path root) {
@@ -630,7 +834,7 @@ std::string LocalToolExecutor::describe_access_scope() const {
 }
 
 std::string LocalToolExecutor::describe_sandbox_status() const {
-    return describe_os_sandbox_support(sandbox_policy());
+    return describe_os_sandbox_support(sandbox_policy(), workspace_root());
 }
 
 std::vector<std::string> LocalToolExecutor::enumerate_system_drives() {
@@ -831,17 +1035,100 @@ bool LocalToolExecutor::resolve_safe_path(std::string_view raw_path,
         return true;
     }
 
+    // 1. Reject embedded NUL bytes, Windows device namespaces (\\?\, \\.\), NTFS ADS, UNC (unless FullPc), and reserved device names
+    if (raw_path.find('\0') != std::string_view::npos) {
+        error_out = "Access denied: path contains embedded NUL byte";
+        return false;
+    }
+    if (raw_path.rfind("\\\\?\\", 0) == 0 || raw_path.rfind("\\\\.\\", 0) == 0 ||
+        raw_path.rfind("//?/", 0) == 0 || raw_path.rfind("//./", 0) == 0) {
+        error_out = "Access denied: Windows device namespace path is blocked: " + std::string(raw_path);
+        return false;
+    }
+    bool is_unc = (raw_path.size() >= 2 &&
+                   ((raw_path[0] == '\\' && raw_path[1] == '\\') ||
+                    (raw_path[0] == '/' && raw_path[1] == '/')));
+    if (is_unc && !(allow_outside || scope == FilesystemScope::FullPc)) {
+        error_out = "Access denied: UNC/network share paths are blocked outside Full PC scope: " + std::string(raw_path);
+        return false;
+    }
+
     std::string expanded = expand_tilde_path(raw_path);
+    size_t first_colon = expanded.find(':');
+    if (first_colon != std::string::npos) {
+        bool valid_drive_colon = (first_colon == 1 && std::isalpha(static_cast<unsigned char>(expanded[0])));
+        size_t next_colon = expanded.find(':', first_colon + 1);
+        if (!valid_drive_colon || next_colon != std::string::npos) {
+            error_out = "Access denied: NTFS Alternate Data Stream or malformed colon in path: " + std::string(raw_path);
+            return false;
+        }
+    }
+
     std::filesystem::path candidate(expanded);
+    for (const auto& comp : candidate) {
+        std::string cs = comp.string();
+        if (!cs.empty() && cs != "." && cs != ".." && is_reserved_win_device_component(cs)) {
+            error_out = "Access denied: reserved Windows device name in path: " + std::string(raw_path);
+            return false;
+        }
+    }
+
     if (candidate.is_relative()) {
         candidate = root / candidate;
     }
 
+    // 2. Fail-closed canonicalization resolving all symlinks & Windows junctions
+    std::filesystem::path norm_cand = candidate.lexically_normal();
+    std::filesystem::path probe = norm_cand;
+    std::vector<std::filesystem::path> tail_parts;
     std::error_code ec;
-    std::filesystem::path resolved = std::filesystem::weakly_canonical(candidate, ec);
-    if (ec) {
-        resolved = candidate.lexically_normal();
+
+    while (!probe.empty()) {
+        ec.clear();
+        auto st = std::filesystem::symlink_status(probe, ec);
+        if (!ec && st.type() != std::filesystem::file_type::not_found) {
+            break;
+        }
+        auto parent = probe.parent_path();
+        if (parent == probe) break;
+        tail_parts.push_back(probe.filename());
+        probe = parent;
     }
+
+    ec.clear();
+    auto probe_st = std::filesystem::symlink_status(probe, ec);
+    std::filesystem::path resolved;
+    if (!ec && probe_st.type() == std::filesystem::file_type::symlink) {
+        std::error_code can_ec;
+        resolved = std::filesystem::canonical(probe, can_ec);
+        if (can_ec) {
+            std::error_code rl_ec;
+            auto link_target = std::filesystem::read_symlink(probe, rl_ec);
+            if (rl_ec) {
+                error_out = "Access denied: failed to resolve symlink target for '" + std::string(raw_path) + "'";
+                return false;
+            }
+            if (link_target.is_relative()) link_target = probe.parent_path() / link_target;
+            resolved = link_target.lexically_normal();
+        }
+    } else {
+        std::error_code can_ec;
+        resolved = std::filesystem::canonical(probe, can_ec);
+        if (can_ec) {
+            error_out = "Access denied: cannot canonicalize existing ancestor for '" + std::string(raw_path) +
+                        "' (" + can_ec.message() + ")";
+            return false;
+        }
+    }
+
+    for (auto it = tail_parts.rbegin(); it != tail_parts.rend(); ++it) {
+        if (*it == "..") {
+            error_out = "Access denied: path traversal component rejected in '" + std::string(raw_path) + "'";
+            return false;
+        }
+        resolved /= *it;
+    }
+    resolved = resolved.lexically_normal();
 
     bool permitted = false;
     if (allow_outside || scope == FilesystemScope::FullPc) {
@@ -865,7 +1152,7 @@ bool LocalToolExecutor::resolve_safe_path(std::string_view raw_path,
     if (!permitted) {
         error_out = "Access denied: path '" + std::string(raw_path) +
                     "' resolves outside allowed scope '" + filesystem_scope_to_string(scope) +
-                    "' (workspace root: '" + root.string() +
+                    "' (resolved: '" + resolved.string() + "', workspace root: '" + root.string() +
                     "'). Add the folder in Settings -> Allowed Folders or adjust OS Sandbox / PC File Access.";
         return false;
     }
@@ -889,6 +1176,7 @@ SandboxCommandSpec LocalToolExecutor::make_sandbox_spec(std::string command,
     spec.policy = sandbox_policy_;
     spec.workspace_root = workspace_root_;
     spec.allowed_folders = allowed_folders_;
+    spec.protect_git_internals = protect_git_internals_;
     return spec;
 }
 
@@ -902,16 +1190,18 @@ bool LocalToolExecutor::check_approval(const ToolApprovalRequest& req) {
         if (approval_mode_ == ApprovalMode::ReadOnly || sandbox_policy_ == SandboxPolicy::ReadOnly) {
             return false;
         }
-        if (approval_mode_ == ApprovalMode::FullAuto) {
-            return true;
-        }
-        if (approval_mode_ == ApprovalMode::AutoEdit &&
-            (req.tool_name == "write_file" || req.tool_name == "edit_file" ||
-             req.tool_name == "apply_patch" || req.tool_name == "move_file")) {
-            return true;
-        }
-        if (session_always_allowed_.count(req.tool_name) > 0) {
-            return true;
+        if (!req.requires_explicit_confirm) {
+            if (approval_mode_ == ApprovalMode::FullAuto) {
+                return true;
+            }
+            if (approval_mode_ == ApprovalMode::AutoEdit &&
+                (req.tool_name == "write_file" || req.tool_name == "edit_file" ||
+                 req.tool_name == "apply_patch" || req.tool_name == "move_file")) {
+                return true;
+            }
+            if (session_always_allowed_.count(req.tool_name) > 0) {
+                return true;
+            }
         }
         cb = approval_cb_;
     }
@@ -921,8 +1211,10 @@ bool LocalToolExecutor::check_approval(const ToolApprovalRequest& req) {
     }
     ApprovalDecision decision = cb(req);
     if (decision == ApprovalDecision::AllowAlwaysForTool) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        session_always_allowed_.insert(req.tool_name);
+        if (!req.requires_explicit_confirm) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            session_always_allowed_.insert(req.tool_name);
+        }
         return true;
     }
     return decision == ApprovalDecision::AllowOnce;
@@ -931,42 +1223,80 @@ bool LocalToolExecutor::check_approval(const ToolApprovalRequest& req) {
 ToolExecutionResult LocalToolExecutor::execute(const std::string& tool_name,
                                                const Json& args,
                                                std::atomic<bool>* cancel_flag) {
-    try {
-        if (tool_name == "read_file") return tool_read_file(args);
-        if (tool_name == "write_file") return tool_write_file(args);
-        if (tool_name == "edit_file") return tool_edit_file(args);
-        if (tool_name == "apply_patch") return tool_apply_patch(args);
-        if (tool_name == "move_file") return tool_move_file(args);
-        if (tool_name == "delete_file") return tool_delete_file(args);
-        if (tool_name == "get_file_info") return tool_get_file_info(args);
-        if (tool_name == "list_dir") return tool_list_dir(args);
-        if (tool_name == "list_drives") return tool_list_drives(args);
-        if (tool_name == "glob_files" || tool_name == "search_files") return tool_glob_files(args);
-        if (tool_name == "grep_search" || tool_name == "search_content") return tool_grep_search(args);
-        if (tool_name == "run_command") return tool_run_command(args, cancel_flag);
-        if (tool_name == "start_background_command") return tool_start_background_command(args);
-        if (tool_name == "get_background_output") return tool_get_background_output(args);
-        if (tool_name == "stop_background_command") return tool_stop_background_command(args);
-        if (tool_name == "git_status") return tool_git_status(args, cancel_flag);
-        if (tool_name == "git_diff") return tool_git_diff(args, cancel_flag);
-        if (tool_name == "git_log") return tool_git_log(args, cancel_flag);
-        if (tool_name == "git_commit") return tool_git_commit(args, cancel_flag);
-        if (tool_name == "github_cli") return tool_github_cli(args, cancel_flag);
-        if (tool_name == "get_system_info") return tool_get_system_info(args, cancel_flag);
-        if (tool_name == "todo_write") return tool_todo_write(args);
-        if (tool_name == "todo_read") return tool_todo_read(args);
-        if (tool_name == "get_project_info") return tool_get_project_info(args);
+    auto t0 = std::chrono::steady_clock::now();
+    ToolExecutionResult res;
+    std::string risk_label = "safe";
+    if (tool_name == "run_command" || tool_name == "start_background_command") {
+        auto risk = classify_command_risk(args.get("command").as_string_or(""), sandbox_policy());
+        risk_label = command_risk_level_to_string(risk.level);
+    }
 
-        ToolExecutionResult res;
-        res.ok = false;
-        res.output = "Unknown local tool: " + tool_name;
-        return res;
+    try {
+        if (tool_name == "read_file") res = tool_read_file(args);
+        else if (tool_name == "read_multiple_files") res = tool_read_multiple_files(args);
+        else if (tool_name == "write_file") res = tool_write_file(args);
+        else if (tool_name == "edit_file") res = tool_edit_file(args);
+        else if (tool_name == "apply_patch") res = tool_apply_patch(args);
+        else if (tool_name == "move_file") res = tool_move_file(args);
+        else if (tool_name == "delete_file") res = tool_delete_file(args);
+        else if (tool_name == "revert_file") res = tool_revert_file(args, cancel_flag);
+        else if (tool_name == "get_file_info") res = tool_get_file_info(args);
+        else if (tool_name == "list_dir") res = tool_list_dir(args);
+        else if (tool_name == "list_drives") res = tool_list_drives(args);
+        else if (tool_name == "glob_files" || tool_name == "search_files") res = tool_glob_files(args);
+        else if (tool_name == "grep_search" || tool_name == "search_content") res = tool_grep_search(args);
+        else if (tool_name == "find_symbol") res = tool_find_symbol(args);
+        else if (tool_name == "run_command") res = tool_run_command(args, cancel_flag);
+        else if (tool_name == "start_background_command") res = tool_start_background_command(args);
+        else if (tool_name == "get_background_output") res = tool_get_background_output(args);
+        else if (tool_name == "stop_background_command") res = tool_stop_background_command(args);
+        else if (tool_name == "git_status") res = tool_git_status(args, cancel_flag);
+        else if (tool_name == "git_diff") res = tool_git_diff(args, cancel_flag);
+        else if (tool_name == "git_log") res = tool_git_log(args, cancel_flag);
+        else if (tool_name == "git_branch") res = tool_git_branch(args, cancel_flag);
+        else if (tool_name == "git_commit") res = tool_git_commit(args, cancel_flag);
+        else if (tool_name == "github_cli") res = tool_github_cli(args, cancel_flag);
+        else if (tool_name == "get_system_info") res = tool_get_system_info(args, cancel_flag);
+        else if (tool_name == "todo_write") res = tool_todo_write(args);
+        else if (tool_name == "todo_read") res = tool_todo_read(args);
+        else if (tool_name == "get_project_info") res = tool_get_project_info(args);
+        else {
+            res.ok = false;
+            res.output = "Unknown local tool: " + tool_name;
+        }
     } catch (const std::exception& ex) {
-        ToolExecutionResult res;
         res.ok = false;
         res.output = std::string("Tool execution exception: ") + ex.what();
-        return res;
     }
+
+    if (redact_secrets_enabled() && should_redact_tool_output(tool_name) && !res.output.empty()) {
+        res.output = redact_secrets(res.output);
+    }
+
+    auto dur_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+    AuditLogEntry ae;
+    ae.timestamp = audit_timestamp_now();
+    ae.tool_name = tool_name;
+    std::string sum = args.get("path").as_string_or(
+        args.get("command").as_string_or(
+            args.get("pattern").as_string_or(
+                args.get("symbol").as_string_or(
+                    args.get("action").as_string_or("")))));
+    if (sum.size() > 140) sum = sum.substr(0, 140) + "...";
+    ae.summary = sum;
+    ae.sandbox_policy = sandbox_policy_to_string(sandbox_policy());
+    ae.risk_level = risk_label;
+    if (res.output.rfind("sandbox: ", 0) == 0) {
+        size_t nl = res.output.find('\n');
+        ae.sandbox_backend = res.output.substr(9, nl == std::string::npos ? std::string::npos : nl - 9);
+    }
+    ae.decision = res.denied ? "denied" : (res.ok ? "ok" : "error");
+    ae.ok = res.ok;
+    ae.duration_ms = dur_ms;
+    record_audit(ae);
+    return res;
 }
 
 ToolExecutionResult LocalToolExecutor::tool_read_file(const Json& args) {
@@ -1067,6 +1397,11 @@ ToolExecutionResult LocalToolExecutor::tool_write_file(const Json& args) {
                   " (" + std::to_string(new_content.size()) + " bytes)";
     req.preview_diff_or_cmd = diff_color.empty() ? "(identical content)" : diff_color;
     req.is_mutating = true;
+    if (protect_git_internals_enabled() && is_protected_git_path(target)) {
+        req.requires_explicit_confirm = true;
+        req.risk_level = "critical";
+        req.summary = "[PROTECTED .git INTERNALS] " + req.summary;
+    }
 
     if (!check_approval(req)) {
         res.denied = true;
@@ -1080,6 +1415,7 @@ ToolExecutionResult LocalToolExecutor::tool_write_file(const Json& args) {
         res.output = err;
         return res;
     }
+    push_undo_snapshot(target, old_content, existed, "write_file");
     res.ok = true;
     res.output = std::string(existed ? "Updated " : "Created ") + target.string() +
                  " (" + std::to_string(new_content.size()) + " bytes)";
@@ -1172,6 +1508,11 @@ ToolExecutionResult LocalToolExecutor::tool_edit_file(const Json& args) {
     req.summary = "Edit " + target.string() + " (" + std::to_string(replace_all ? count : 1) + " replacement(s))";
     req.preview_diff_or_cmd = diff_color;
     req.is_mutating = true;
+    if (protect_git_internals_enabled() && is_protected_git_path(target)) {
+        req.requires_explicit_confirm = true;
+        req.risk_level = "critical";
+        req.summary = "[PROTECTED .git INTERNALS] " + req.summary;
+    }
 
     if (!check_approval(req)) {
         res.denied = true;
@@ -1185,6 +1526,7 @@ ToolExecutionResult LocalToolExecutor::tool_edit_file(const Json& args) {
         res.output = err;
         return res;
     }
+    push_undo_snapshot(target, content, true, "edit_file");
     res.ok = true;
     res.output = "Edited " + target.string() + " (" + std::to_string(replace_all ? count : 1) +
                  " replacement(s))\n" + diff_plain;
@@ -1397,6 +1739,17 @@ ToolExecutionResult LocalToolExecutor::tool_apply_patch(const Json& args) {
     req.summary = "Apply patch across " + std::to_string(plan.size()) + " file(s)";
     req.preview_diff_or_cmd = combined_diff_color.str();
     req.is_mutating = true;
+    if (protect_git_internals_enabled()) {
+        for (const auto& op : plan) {
+            if (is_protected_git_path(op.target) ||
+                (!op.move_raw_path.empty() && is_protected_git_path(op.move_target))) {
+                req.requires_explicit_confirm = true;
+                req.risk_level = "critical";
+                req.summary = "[PROTECTED .git INTERNALS] " + req.summary;
+                break;
+            }
+        }
+    }
 
     if (!check_approval(req)) {
         res.denied = true;
@@ -1416,12 +1769,14 @@ ToolExecutionResult LocalToolExecutor::tool_apply_patch(const Json& args) {
                 res.output = "Failed deleting " + op.raw_path + ": " + ec.message();
                 return res;
             }
+            push_undo_snapshot(op.target, op.old_content, true, "apply_patch");
             summary << "  D " << op.raw_path << "\n";
         } else if (op.kind == OpKind::Add) {
             if (!write_file_atomic(op.target, op.new_content, err)) {
                 res.output = "Failed creating " + op.raw_path + ": " + err;
                 return res;
             }
+            push_undo_snapshot(op.target, "", false, "apply_patch");
             summary << "  A " << op.raw_path << "\n";
         } else {
             std::filesystem::path dest = op.move_raw_path.empty() ? op.target : op.move_target;
@@ -1429,6 +1784,7 @@ ToolExecutionResult LocalToolExecutor::tool_apply_patch(const Json& args) {
                 res.output = "Failed updating " + dest.string() + ": " + err;
                 return res;
             }
+            push_undo_snapshot(dest, op.old_content, true, "apply_patch");
             if (!op.move_raw_path.empty() && dest != op.target) {
                 std::filesystem::remove(op.target, ec);
                 summary << "  R " << op.raw_path << " -> " << op.move_raw_path << "\n";
@@ -1473,6 +1829,11 @@ ToolExecutionResult LocalToolExecutor::tool_move_file(const Json& args) {
     req.summary = "Move " + src.string() + " -> " + dst.string();
     req.preview_diff_or_cmd = "MOVE " + src.string() + " -> " + dst.string();
     req.is_mutating = true;
+    if (protect_git_internals_enabled() && (is_protected_git_path(src) || is_protected_git_path(dst))) {
+        req.requires_explicit_confirm = true;
+        req.risk_level = "critical";
+        req.summary = "[PROTECTED .git INTERNALS] " + req.summary;
+    }
 
     if (!check_approval(req)) {
         res.denied = true;
@@ -1545,6 +1906,11 @@ ToolExecutionResult LocalToolExecutor::tool_delete_file(const Json& args) {
     req.summary = "Delete file " + target.string();
     req.preview_diff_or_cmd = "REMOVE " + target.string();
     req.is_mutating = true;
+    if (protect_git_internals_enabled() && is_protected_git_path(target)) {
+        req.requires_explicit_confirm = true;
+        req.risk_level = "critical";
+        req.summary = "[PROTECTED .git INTERNALS] " + req.summary;
+    }
 
     if (!check_approval(req)) {
         res.denied = true;
@@ -1557,6 +1923,9 @@ ToolExecutionResult LocalToolExecutor::tool_delete_file(const Json& args) {
     if (!std::filesystem::remove(target, ec) || ec) {
         res.output = "Failed to delete file: " + ec.message();
         return res;
+    }
+    if (res.had_previous_file) {
+        push_undo_snapshot(target, old_content, true, "delete_file");
     }
     res.ok = true;
     res.output = "Deleted " + target.string();
@@ -1789,6 +2158,97 @@ ToolExecutionResult LocalToolExecutor::tool_glob_files(const Json& args) {
     return res;
 }
 
+ToolExecutionResult LocalToolExecutor::tool_read_multiple_files(const Json& args) {
+    ToolExecutionResult res;
+    if (!args.get("paths").is_array() || args.get("paths").as_array().empty()) {
+        res.output = "Missing required argument: paths (array of up to 10 file paths)";
+        return res;
+    }
+    int64_t max_lines = std::clamp<int64_t>(args.get("max_lines_per_file").as_int(200), 10, 1000);
+    std::ostringstream oss;
+    size_t count = 0;
+    size_t ok_count = 0;
+    for (const auto& item : args.get("paths").as_array()) {
+        if (!item.is_string() || item.as_string().empty()) continue;
+        if (count >= 10) {
+            oss << "\n... [capped at 10 files per read_multiple_files call]\n";
+            break;
+        }
+        ++count;
+        Json sub = Json::object();
+        sub.set("path", item.as_string());
+        sub.set("offset", static_cast<int64_t>(1));
+        sub.set("limit", max_lines);
+        ToolExecutionResult r = tool_read_file(sub);
+        oss << "=== FILE: " << item.as_string() << (r.ok ? "" : " [ERROR]") << " ===\n"
+            << r.output << "\n";
+        if (r.ok) ++ok_count;
+        if (oss.tellp() > static_cast<std::streamoff>(kMaxOutputChars - 1024)) {
+            oss << "... [combined batch output truncated]\n";
+            break;
+        }
+    }
+    res.ok = (ok_count > 0);
+    res.output = oss.str();
+    return res;
+}
+
+ToolExecutionResult LocalToolExecutor::tool_revert_file(const Json& args, std::atomic<bool>* cancel_flag) {
+    ToolExecutionResult res;
+    std::string raw_path = args.get("path").as_string_or("");
+    if (raw_path.empty()) {
+        res.output = "Missing required argument: path";
+        return res;
+    }
+    std::string mode = to_lower_copy(args.get("mode").as_string_or("auto"));
+    std::filesystem::path target;
+    std::string err;
+    if (!resolve_safe_path(raw_path, target, err)) {
+        res.output = err;
+        return res;
+    }
+
+    ToolApprovalRequest req;
+    req.tool_name = "revert_file";
+    req.summary = "Revert " + target.string() + " (mode=" + mode + ")";
+    req.preview_diff_or_cmd = "REVERT (" + mode + ") " + target.string();
+    req.is_mutating = true;
+    if (!check_approval(req)) {
+        res.denied = true;
+        res.output = (approval_mode() == ApprovalMode::ReadOnly || sandbox_policy() == SandboxPolicy::ReadOnly)
+                         ? ("Blocked in read-only mode/sandbox: revert_file on " + raw_path)
+                         : ("User denied revert_file on " + raw_path);
+        return res;
+    }
+
+    if (mode == "snapshot" || mode == "auto") {
+        std::string msg;
+        if (revert_last_edit_for_path(raw_path, msg)) {
+            res.ok = true;
+            res.edited_path = raw_path;
+            res.output = msg;
+            return res;
+        }
+        if (mode == "snapshot") {
+            res.output = msg;
+            return res;
+        }
+    }
+
+    std::filesystem::path root = workspace_root();
+    std::error_code ec;
+    auto rel = std::filesystem::relative(target, root, ec);
+    std::string git_target = (!ec && !rel.empty()) ? normalize_slashes(rel.string()) : target.string();
+    std::string cmd = "git -c safe.directory=* checkout -- " + quote_shell_arg(git_target);
+    SandboxExecResult sr = run_sandboxed_command(make_sandbox_spec(cmd, root, "cmd", 30), cancel_flag);
+    res.ok = sr.ok && sr.exit_code == 0;
+    res.edited_path = raw_path;
+    res.output = res.ok ? ("Reverted via git checkout: " + git_target)
+                        : ("Failed reverting file (no session snapshot and git checkout exited " +
+                           std::to_string(sr.exit_code) + "): " + sr.output);
+    return res;
+}
+
 ToolExecutionResult LocalToolExecutor::tool_grep_search(const Json& args) {
     ToolExecutionResult res;
     std::string pattern_str = args.get("pattern").as_string_or("");
@@ -1800,15 +2260,21 @@ ToolExecutionResult LocalToolExecutor::tool_grep_search(const Json& args) {
     std::string file_pattern = normalize_slashes(args.get("file_pattern").as_string_or(""));
     int64_t max_results = std::clamp<int64_t>(args.get("max_results").as_int(100), 1, 1000);
     bool icase = args.get("case_insensitive").as_bool(false);
+    bool literal = args.get("literal").as_bool(false);
+    bool files_only = args.get("files_only").as_bool(false);
+    int64_t ctx_lines = std::clamp<int64_t>(args.get("context_lines").as_int(0), 0, 5);
 
     std::regex re;
-    try {
-        auto flags = std::regex::ECMAScript;
-        if (icase) flags |= std::regex::icase;
-        re = std::regex(pattern_str, flags);
-    } catch (const std::regex_error& ex) {
-        res.output = std::string("Invalid regular expression: ") + ex.what();
-        return res;
+    std::string literal_needle = icase ? to_lower_copy(pattern_str) : pattern_str;
+    if (!literal) {
+        try {
+            auto flags = std::regex::ECMAScript;
+            if (icase) flags |= std::regex::icase;
+            re = std::regex(pattern_str, flags);
+        } catch (const std::regex_error& ex) {
+            res.output = std::string("Invalid regular expression (tip: pass literal=true for exact string search): ") + ex.what();
+            return res;
+        }
     }
 
     std::filesystem::path root;
@@ -1820,6 +2286,14 @@ ToolExecutionResult LocalToolExecutor::tool_grep_search(const Json& args) {
 
     std::ostringstream oss;
     int64_t hits = 0;
+
+    auto line_matches = [&](const std::string& line) -> bool {
+        if (literal) {
+            if (icase) return to_lower_copy(line).find(literal_needle) != std::string::npos;
+            return line.find(literal_needle) != std::string::npos;
+        }
+        return std::regex_search(line, re);
+    };
 
     auto scan_file = [&](const std::filesystem::path& file_path, const std::string& display) {
         if (!file_pattern.empty()) {
@@ -1833,17 +2307,29 @@ ToolExecutionResult LocalToolExecutor::tool_grep_search(const Json& args) {
         if (!read_file_bytes(file_path, 1024u * 1024u, content, read_err)) return;
         if (is_binary_buffer(content)) return;
 
-        std::istringstream iss(content);
-        std::string line;
-        int64_t line_no = 0;
-        while (std::getline(iss, line) && hits < max_results) {
-            ++line_no;
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (std::regex_search(line, re)) {
-                if (line.size() > 300) line = line.substr(0, 300) + "...";
-                oss << display << ":" << line_no << ": " << line << "\n";
-                ++hits;
+        bool trailing_nl = false;
+        std::vector<std::string> lines = split_lines_exact(content, trailing_nl);
+        bool file_reported = false;
+        for (size_t idx = 0; idx < lines.size() && hits < max_results; ++idx) {
+            if (!line_matches(lines[idx])) continue;
+            if (files_only) {
+                if (!file_reported) {
+                    oss << display << "\n";
+                    file_reported = true;
+                    ++hits;
+                }
+                break;
             }
+            size_t b = (idx >= static_cast<size_t>(ctx_lines)) ? (idx - static_cast<size_t>(ctx_lines)) : 0;
+            size_t e = std::min(lines.size() - 1, idx + static_cast<size_t>(ctx_lines));
+            for (size_t k = b; k <= e; ++k) {
+                std::string text_line = lines[k];
+                if (text_line.size() > 300) text_line = text_line.substr(0, 300) + "...";
+                char sep = (k == idx) ? ':' : '-';
+                oss << display << ":" << (k + 1) << sep << " " << text_line << "\n";
+            }
+            if (ctx_lines > 0) oss << "--\n";
+            ++hits;
         }
     };
 
@@ -1876,6 +2362,96 @@ ToolExecutionResult LocalToolExecutor::tool_grep_search(const Json& args) {
     return res;
 }
 
+ToolExecutionResult LocalToolExecutor::tool_find_symbol(const Json& args) {
+    ToolExecutionResult res;
+    std::string symbol = args.get("symbol").as_string_or("");
+    if (symbol.empty()) {
+        res.output = "Missing required argument: symbol";
+        return res;
+    }
+    std::string raw_path = args.get("path").as_string_or(".");
+    std::string file_pattern = normalize_slashes(args.get("file_pattern").as_string_or(""));
+    int64_t max_results = std::clamp<int64_t>(args.get("max_results").as_int(60), 1, 300);
+
+    std::string esc;
+    for (char c : symbol) {
+        if (std::string(".^$|()[]{}+*?\\").find(c) != std::string::npos) esc.push_back('\\');
+        esc.push_back(c);
+    }
+
+    std::string pat =
+        "(^|[^A-Za-z0-9_])("
+        "(class|struct|enum(\\s+class)?|interface|trait|namespace|record|type|def|fn|func|function|sub)\\s+" + esc + "\\b"
+        "|[A-Za-z0-9_:<>*&\\[\\]]+\\s+([A-Za-z0-9_]+::)?" + esc + "\\s*\\("
+        "|(const|let|var|export\\s+(default\\s+)?(async\\s+)?(function|class|const))\\s+" + esc + "\\b"
+        ")";
+    std::regex re;
+    try {
+        re = std::regex(pat, std::regex::ECMAScript);
+    } catch (const std::regex_error& ex) {
+        res.output = std::string("Symbol regex error: ") + ex.what();
+        return res;
+    }
+
+    std::filesystem::path root;
+    std::string err;
+    if (!resolve_safe_path(raw_path, root, err)) {
+        res.output = err;
+        return res;
+    }
+
+    std::ostringstream oss;
+    int64_t hits = 0;
+    auto scan = [&](const std::filesystem::path& file_path, const std::string& display) {
+        if (!file_pattern.empty()) {
+            std::string fname = file_path.filename().string();
+            if (!glob_match(file_pattern, display) && !glob_match(file_pattern, fname)) return;
+        }
+        std::string content, rerr;
+        if (!read_file_bytes(file_path, 1024u * 1024u, content, rerr)) return;
+        if (is_binary_buffer(content)) return;
+        if (content.find(symbol) == std::string::npos) return;
+
+        bool trailing_nl = false;
+        auto lines = split_lines_exact(content, trailing_nl);
+        for (size_t i = 0; i < lines.size() && hits < max_results; ++i) {
+            if (lines[i].find(symbol) == std::string::npos) continue;
+            if (std::regex_search(lines[i], re)) {
+                std::string l = lines[i];
+                if (l.size() > 260) l = l.substr(0, 260) + "...";
+                oss << display << ":" << (i + 1) << ": " << l << "\n";
+                ++hits;
+            }
+        }
+    };
+
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(root, ec)) {
+        scan(root, normalize_slashes(root.filename().string()));
+    } else if (std::filesystem::is_directory(root, ec)) {
+        std::filesystem::recursive_directory_iterator it(
+            root, std::filesystem::directory_options::skip_permission_denied, ec);
+        std::filesystem::recursive_directory_iterator end;
+        for (; !ec && it != end && hits < max_results; it.increment(ec)) {
+            std::error_code e2;
+            if (it->is_directory(e2)) {
+                if (should_skip_dir_name(it->path().filename().string())) it.disable_recursion_pending();
+                continue;
+            }
+            if (!it->is_regular_file(e2)) continue;
+            auto rel = std::filesystem::relative(it->path(), root, e2);
+            scan(it->path(), e2 ? it->path().string() : normalize_slashes(rel.string()));
+        }
+    } else {
+        res.output = "Path not found: " + root.string();
+        return res;
+    }
+
+    res.ok = true;
+    res.output = (hits == 0) ? ("(no symbol definitions found for '" + symbol + "')") : oss.str();
+    return res;
+}
+
 ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::atomic<bool>* cancel_flag) {
     ToolExecutionResult res;
     std::string command = args.get("command").as_string_or("");
@@ -1899,19 +2475,26 @@ ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::a
         return res;
     }
 
+    CommandRiskReport risk = classify_command_risk(command, sandbox_policy());
     ToolApprovalRequest req;
     req.tool_name = "run_command";
-    req.summary = "Run " + shell_pref + " command in " + cwd.string() +
+    req.risk_level = command_risk_level_to_string(risk.level);
+    req.requires_explicit_confirm = risk.blocks_auto_approval;
+    req.summary = (risk.blocks_auto_approval ? ("[CRITICAL RISK: " + risk.reason + "] ") : "") +
+                  "Run " + shell_pref + " command in " + cwd.string() +
                   " [sandbox: " + sandbox_policy_to_string(sandbox_policy()) +
-                  ", timeout " + std::to_string(timeout_sec) + "s]";
+                  ", timeout " + std::to_string(timeout_sec) + "s]" +
+                  (!risk.reason.empty() && !risk.blocks_auto_approval ? (" (" + risk.reason + ")") : "");
     req.preview_diff_or_cmd = "$ " + command;
     req.is_mutating = true;
 
     if (!check_approval(req)) {
         res.denied = true;
-        res.output = (approval_mode() == ApprovalMode::ReadOnly || sandbox_policy() == SandboxPolicy::ReadOnly)
-                         ? ("Blocked in read-only mode/sandbox: run_command: " + command)
-                         : ("User denied run_command: " + command);
+        res.output = risk.blocks_auto_approval
+                         ? ("Blocked critical-risk command (" + risk.reason + "): " + command)
+                         : ((approval_mode() == ApprovalMode::ReadOnly || sandbox_policy() == SandboxPolicy::ReadOnly)
+                                ? ("Blocked in read-only mode/sandbox: run_command: " + command)
+                                : ("User denied run_command: " + command));
         return res;
     }
 
@@ -1919,12 +2502,15 @@ ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::a
     SandboxExecResult sr = run_sandboxed_command(spec, cancel_flag, kMaxCommandOutputBytes);
 
     std::ostringstream oss;
-    if (sr.cancelled) {
+    if (sr.fail_closed) {
+        oss << "[SANDBOX FAIL-CLOSED]\n";
+    } else if (sr.cancelled) {
         oss << "[cancelled by user]\n";
     } else if (sr.timed_out) {
         oss << "[timed out after " << timeout_sec << "s]\n";
     }
-    oss << "sandbox: " << sr.backend << " (" << sandbox_policy_to_string(spec.policy) << ")\n";
+    oss << "sandbox: " << sr.backend << " (" << sandbox_policy_to_string(spec.policy) << ")"
+        << (!sr.isolation_summary.empty() ? (" [" + sr.isolation_summary + "]") : "") << "\n";
     oss << "exit_code: " << sr.exit_code << "\n";
     if (!sr.output.empty()) {
         if (sr.output.size() > kMaxOutputChars) {
@@ -1960,9 +2546,13 @@ ToolExecutionResult LocalToolExecutor::tool_start_background_command(const Json&
         return res;
     }
 
+    CommandRiskReport risk = classify_command_risk(command, sandbox_policy());
     ToolApprovalRequest req;
     req.tool_name = "start_background_command";
-    req.summary = "Start background " + shell_pref + " command in " + cwd.string() +
+    req.risk_level = command_risk_level_to_string(risk.level);
+    req.requires_explicit_confirm = risk.blocks_auto_approval;
+    req.summary = (risk.blocks_auto_approval ? ("[CRITICAL RISK: " + risk.reason + "] ") : "") +
+                  "Start background " + shell_pref + " command in " + cwd.string() +
                   " [sandbox: " + sandbox_policy_to_string(sandbox_policy()) + "]";
     req.preview_diff_or_cmd = "$ " + command + " &";
     req.is_mutating = true;
@@ -2113,6 +2703,58 @@ ToolExecutionResult LocalToolExecutor::tool_git_log(const Json& args, std::atomi
     SandboxExecResult sr = run_sandboxed_command(spec, cancel_flag, kMaxOutputChars);
     res.ok = sr.ok && sr.exit_code == 0;
     res.output = sr.output.empty() ? "(no commits)" : sr.output;
+    return res;
+}
+
+ToolExecutionResult LocalToolExecutor::tool_git_branch(const Json& args, std::atomic<bool>* cancel_flag) {
+    ToolExecutionResult res;
+    std::string raw_cwd = args.get("path").as_string_or(".");
+    std::string action = to_lower_copy(args.get("action").as_string_or("list"));
+    std::string name = args.get("name").as_string_or("");
+
+    std::filesystem::path cwd;
+    std::string err;
+    if (!resolve_safe_path(raw_cwd, cwd, err)) {
+        res.output = err;
+        return res;
+    }
+
+    std::string cmd;
+    bool is_mut = false;
+    if (action == "list") {
+        cmd = "git -c safe.directory=* branch -a -v";
+    } else if (action == "current") {
+        cmd = "git -c safe.directory=* branch --show-current";
+    } else if (action == "create" || action == "switch" || action == "delete") {
+        if (name.empty() || !is_safe_identifier_arg(name) || name[0] == '-') {
+            res.output = "Invalid or missing branch name: " + name;
+            return res;
+        }
+        is_mut = true;
+        if (action == "create") cmd = "git -c safe.directory=* checkout -b " + quote_shell_arg(name);
+        else if (action == "switch") cmd = "git -c safe.directory=* checkout " + quote_shell_arg(name);
+        else cmd = "git -c safe.directory=* branch -d " + quote_shell_arg(name);
+    } else {
+        res.output = "Unsupported git_branch action (use: list, current, create, switch, delete)";
+        return res;
+    }
+
+    if (is_mut) {
+        ToolApprovalRequest req;
+        req.tool_name = "git_branch";
+        req.summary = "Git branch (" + action + " " + name + ") in " + cwd.string();
+        req.preview_diff_or_cmd = "$ " + cmd;
+        req.is_mutating = true;
+        if (!check_approval(req)) {
+            res.denied = true;
+            res.output = "User denied or read-only blocked git_branch " + action;
+            return res;
+        }
+    }
+
+    SandboxExecResult sr = run_sandboxed_command(make_sandbox_spec(cmd, cwd, "cmd", 30, false), cancel_flag, kMaxOutputChars);
+    res.ok = sr.ok && sr.exit_code == 0;
+    res.output = sr.output.empty() ? "(ok)" : sr.output;
     return res;
 }
 
@@ -2568,6 +3210,14 @@ Json LocalToolExecutor::mcp_tool_definitions_for_workspace(const std::string& wo
     }
     {
         Json p = Json::object();
+        p.set("paths", prop_string_array("Array of up to 10 local file paths to read in one batch."));
+        p.set("max_lines_per_file", prop_int("Maximum lines to read per file (default: 200, max: 1000)."));
+        tools.push_back(make_tool_def("read_multiple_files",
+            "Read up to 10 local files in a single tool call to minimize round-trips." + ctx_note,
+            std::move(p), {"paths"}));
+    }
+    {
+        Json p = Json::object();
         p.set("path", prop_string("Path to create or overwrite on the local PC."));
         p.set("content", prop_string("Complete UTF-8 text content to write."));
         tools.push_back(make_tool_def("write_file",
@@ -2609,6 +3259,14 @@ Json LocalToolExecutor::mcp_tool_definitions_for_workspace(const std::string& wo
     }
     {
         Json p = Json::object();
+        p.set("path", prop_string("Path to the modified or deleted file to revert."));
+        p.set("mode", prop_string("Revert source: 'auto' (DustCode snapshot then git), 'snapshot', or 'git'."));
+        tools.push_back(make_tool_def("revert_file",
+            "Safely revert a local file using DustCode's multi-level edit snapshot history or git checkout." + ctx_note,
+            std::move(p), {"path"}));
+    }
+    {
+        Json p = Json::object();
         p.set("path", prop_string("Path to inspect."));
         tools.push_back(make_tool_def("get_file_info",
             "Inspect file metadata on the local PC: type, byte size, binary flag, line count, and SHA-256 hash." + ctx_note,
@@ -2625,14 +3283,27 @@ Json LocalToolExecutor::mcp_tool_definitions_for_workspace(const std::string& wo
     }
     {
         Json p = Json::object();
-        p.set("pattern", prop_string("ECMAScript regular expression to search for."));
+        p.set("pattern", prop_string("ECMAScript regex or exact substring (when literal=true) to search for."));
         p.set("path", prop_string("File or directory to search in (default: '.')."));
         p.set("file_pattern", prop_string("Optional filename glob filter such as '*.cpp' or '*.cs'."));
         p.set("case_insensitive", prop_bool("Case-insensitive matching (default: false)."));
-        p.set("max_results", prop_int("Maximum matching lines (default: 100, max: 1000)."));
+        p.set("literal", prop_bool("Treat pattern as a literal fixed string instead of regex (default: false)."));
+        p.set("context_lines", prop_int("Lines of before/after context around each match (0 to 5, default: 0)."));
+        p.set("files_only", prop_bool("Return only matching file paths (default: false)."));
+        p.set("max_results", prop_int("Maximum matching lines or files (default: 100, max: 1000)."));
         tools.push_back(make_tool_def("grep_search",
-            "Search local PC text files for a regular expression." + ctx_note,
+            "Search local PC text files with regex or literal matching and optional context lines." + ctx_note,
             std::move(p), {"pattern"}));
+    }
+    {
+        Json p = Json::object();
+        p.set("symbol", prop_string("Class, struct, function, method, interface, or type symbol name to locate."));
+        p.set("path", prop_string("File or directory to search in (default: '.')."));
+        p.set("file_pattern", prop_string("Optional filename glob filter such as '*.cpp' or '*.cs'."));
+        p.set("max_results", prop_int("Maximum symbol definition hits (default: 60, max: 300)."));
+        tools.push_back(make_tool_def("find_symbol",
+            "Locate symbol definitions (classes, structs, functions, methods, interfaces) across the local project." + ctx_note,
+            std::move(p), {"symbol"}));
     }
 
     // Sandboxed command & background process tools (4)
@@ -2697,6 +3368,15 @@ Json LocalToolExecutor::mcp_tool_definitions_for_workspace(const std::string& wo
         p.set("file", prop_string("Optional relative file path filter."));
         tools.push_back(make_tool_def("git_log",
             "Show recent Git commit history in the local repository (read-only)." + ctx_note,
+            std::move(p), {}));
+    }
+    {
+        Json p = Json::object();
+        p.set("action", prop_string("Action: 'list' (default), 'current', 'create', 'switch', or 'delete'."));
+        p.set("name", prop_string("Branch name for create, switch, or delete."));
+        p.set("path", prop_string("Repository directory path (default: '.')."));
+        tools.push_back(make_tool_def("git_branch",
+            "Inspect, create, switch, or safely delete Git branches in the local repository." + ctx_note,
             std::move(p), {}));
     }
     {
@@ -2773,7 +3453,7 @@ std::string LocalToolExecutor::build_mcp_server_instructions() const {
         << "Active OS Sandbox: " << describe_sandbox_status() << ". "
         << "Approval mode: " << approval_mode_to_string(approval_mode()) << ". "
         << "Whenever the user asks about files, folders, drives, code, patches, git, GitHub CLI, builds, toolchains, background tasks, or commands on their PC, "
-        << "USE THESE 24 LOCAL TOOLS (get_project_info, list_drives, list_dir, read_file, write_file, edit_file, apply_patch, move_file, delete_file, get_file_info, glob_files, grep_search, run_command, start_background_command, get_background_output, stop_background_command, git_status, git_diff, git_log, git_commit, github_cli, get_system_info, todo_write, todo_read) "
+        << "USE THESE 28 LOCAL TOOLS (get_project_info, list_drives, list_dir, read_file, read_multiple_files, write_file, edit_file, apply_patch, move_file, delete_file, revert_file, get_file_info, glob_files, grep_search, find_symbol, run_command, start_background_command, get_background_output, stop_background_command, git_status, git_diff, git_log, git_branch, git_commit, github_cli, get_system_info, todo_write, todo_read) "
         << "instead of Dust cloud conversation/pod file tools like files__list.\n";
     std::string combined = build_combined_instructions();
     if (!combined.empty()) {
@@ -2908,12 +3588,12 @@ std::string LocalToolExecutor::build_fallback_tool_prompt(bool hybrid_with_mcp) 
         << "then sends you the output in the next message (`<dustcode_tool_result>...`). "
         << "Whenever you need to work on my PC, output one or more blocks in this exact format and wait for `<dustcode_tool_result>`:\n"
         << "<dustcode_tool>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</dustcode_tool>\n"
-        << "Supported local IDE tools (24):\n"
+        << "Supported local IDE tools (28):\n"
         << "- get_project_info(), list_drives(), list_dir(path?, recursive?, max_depth?), get_file_info(path)\n"
-        << "- read_file(path, offset?, limit?), write_file(path, content), edit_file(path, old_string, new_string, replace_all?, expected_replacements?), apply_patch(patch)\n"
-        << "- move_file(source, destination), delete_file(path), glob_files(pattern, path?), grep_search(pattern, path?, file_pattern?)\n"
+        << "- read_file(path, offset?, limit?), read_multiple_files(paths, max_lines_per_file?), write_file(path, content), edit_file(path, old_string, new_string, replace_all?, expected_replacements?), apply_patch(patch)\n"
+        << "- move_file(source, destination), delete_file(path), revert_file(path, mode?), glob_files(pattern, path?), grep_search(pattern, path?, file_pattern?, literal?, context_lines?, files_only?), find_symbol(symbol, path?, file_pattern?)\n"
         << "- run_command(command, cwd?, shell?, timeout_sec?), start_background_command(command, cwd?, shell?), get_background_output(job_id), stop_background_command(job_id)\n"
-        << "- git_status(path?), git_diff(path?, staged?, stat?, file?), git_log(path?, count?, file?), git_commit(message, all?, files?, path?)\n"
+        << "- git_status(path?), git_diff(path?, staged?, stat?, file?), git_log(path?, count?, file?), git_branch(action?, name?, path?), git_commit(message, all?, files?, path?)\n"
         << "- github_cli(action, repo?, number?, title?, body?, extra_args?), get_system_info(include_toolchains?, include_processes?)\n"
         << "- todo_write(todos), todo_read()\n\n";
     return oss.str();

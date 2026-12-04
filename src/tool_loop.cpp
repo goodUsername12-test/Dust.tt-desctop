@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <sstream>
+#include <thread>
 
 namespace dustcode {
 namespace {
@@ -474,9 +476,16 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
             std::string msg_cursor;
             ev_res = api_.stream_agent_message_events(
                 conversation_id_, active_agent_msg_id, msg_cursor, event_handler, cancel_flag, 10);
-            if (!ev_res.ok && ev_res.status_code == 404 && !terminal_reached) {
-                ev_res = api_.stream_conversation_events(
-                    conversation_id_, last_event_id_, event_handler, cancel_flag, 8);
+            if (!ev_res.ok && !terminal_reached && !(cancel_flag && cancel_flag->load(std::memory_order_relaxed))) {
+                if (ev_res.status_code == 404) {
+                    ev_res = api_.stream_conversation_events(
+                        conversation_id_, last_event_id_, event_handler, cancel_flag, 8);
+                } else {
+                    if (cb.on_status) cb.on_status("Stream interrupted; reconnecting to recover response...");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+                    ev_res = api_.stream_agent_message_events(
+                        conversation_id_, active_agent_msg_id, msg_cursor, event_handler, cancel_flag, 10);
+                }
             }
         } else {
             ev_res = api_.stream_conversation_events(
@@ -501,9 +510,27 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
             return result;
         }
         if (!ev_res.ok && !terminal_reached) {
-            result.error = ev_res.error;
-            result.conversation_id = conversation_id_;
-            return result;
+            // Recovery safety net: check whether the agent completed server-side during a transient disconnect
+            if (!active_agent_msg_id.empty()) {
+                std::string conv_title;
+                std::vector<ConversationMessageRecord> conv_msgs;
+                if (api_.get_conversation(conversation_id_, conv_title, conv_msgs).ok) {
+                    for (const auto& cm : conv_msgs) {
+                        if (cm.sid == active_agent_msg_id && !cm.content.empty()) {
+                            if (streamed_text.empty() && cb.on_token) cb.on_token(cm.content);
+                            streamed_text = cm.content;
+                            terminal_reached = true;
+                            ev_res.ok = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!ev_res.ok && !terminal_reached) {
+                result.error = ev_res.error;
+                result.conversation_id = conversation_id_;
+                return result;
+            }
         }
 
         if (streamed_text.empty() && !active_agent_msg_id.empty()) {

@@ -279,7 +279,11 @@ public sealed class PendingApprovalItem
     public string Title { get; init; } = "";
     public string Subtitle { get; init; } = "";
     public string Preview { get; init; } = "";
-    public string Badge => IsServerAction ? "DUST WORKSPACE TOOL" : "LOCAL PC TOOL";
+    public string RiskLevel { get; init; } = "safe";
+    public bool RequiresExplicitConfirm { get; init; }
+    public string Badge => IsServerAction
+        ? "DUST WORKSPACE TOOL"
+        : (RequiresExplicitConfirm || RiskLevel == "critical" ? "CRITICAL RISK - EXPLICIT CONFIRM" : "LOCAL PC TOOL");
 }
 
 public sealed class QuestionChoiceItem : ObservableObject

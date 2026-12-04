@@ -232,7 +232,7 @@ HttpRequest DustApiClient::make_request(const std::string& method, const std::st
     req.url = snap.api_base_url() + path;
     req.headers["Authorization"] = "Bearer " + snap.access_token;
     req.headers["Accept"] = "application/json";
-    req.headers["User-Agent"] = "DustCode Desktop/2.4.0";
+    req.headers["User-Agent"] = "DustCode Desktop/2.5.0";
     if (!body.empty()) {
         req.headers["Content-Type"] = "application/json";
         req.body = body;
@@ -251,6 +251,18 @@ HttpResponse DustApiClient::execute_with_auth_retry(const std::string& method,
             if (force_refresh_token()) {
                 resp = http_.request(make_request(method, path, body));
             }
+        }
+    }
+    // Automatic bounded retry for transient 429/5xx/connection drops on idempotent GET requests
+    if (method == "GET" && !resp.ok() && !resp.cancelled) {
+        static constexpr int kRetryMs[] = {200, 500};
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool transient = (resp.status_code == 0 || resp.status_code == 429 ||
+                              resp.status_code == 502 || resp.status_code == 503 || resp.status_code == 504);
+            if (!transient) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(kRetryMs[attempt]));
+            resp = http_.request(make_request(method, path, body));
+            if (resp.ok() || resp.cancelled) break;
         }
     }
     return resp;
@@ -281,6 +293,12 @@ Json DustApiClient::build_context(const std::vector<std::string>& client_mcp_ser
 std::string DustApiClient::extract_api_error(const HttpResponse& resp) const {
     if (resp.cancelled) return "Request cancelled";
     if (!resp.error.empty()) return resp.error;
+    std::string hint;
+    if (resp.status_code == 401) hint = " (session expired; open Account -> Sign in again)";
+    else if (resp.status_code == 403) hint = " (check workspace/Pod permissions)";
+    else if (resp.status_code == 429) hint = " (rate limited; wait briefly and retry)";
+    else if (resp.status_code >= 500) hint = " (Dust service temporarily unavailable)";
+
     auto parsed = Json::parse(resp.body);
     if (parsed && parsed->is_object()) {
         const Json& err = parsed->get("error");
@@ -289,15 +307,15 @@ std::string DustApiClient::extract_api_error(const HttpResponse& resp) const {
             std::string msg = err.get("message").as_string_or("");
             if (!msg.empty()) {
                 return "HTTP " + std::to_string(resp.status_code) +
-                       (type.empty() ? "" : " (" + type + ")") + ": " + msg;
+                       (type.empty() ? "" : " (" + type + ")") + ": " + msg + hint;
             }
         }
         if (parsed->contains("message") && parsed->get("message").is_string()) {
-            return "HTTP " + std::to_string(resp.status_code) + ": " + parsed->get("message").as_string();
+            return "HTTP " + std::to_string(resp.status_code) + ": " + parsed->get("message").as_string() + hint;
         }
     }
     std::string snippet = resp.body.substr(0, 300);
-    return "HTTP " + std::to_string(resp.status_code) + (snippet.empty() ? "" : ": " + snippet);
+    return "HTTP " + std::to_string(resp.status_code) + (snippet.empty() ? "" : ": " + snippet) + hint;
 }
 
 DustApiResult DustApiClient::get_me(UserProfile& out_user) const {
@@ -1407,6 +1425,12 @@ DustApiResult DustApiClient::upload_pod_file(const std::string& pod_id,
     req.body = std::move(bytes);
 
     HttpResponse resp = http_.request(req);
+    if (resp.status_code == 401 && snap.auth_mode == AuthMode::OAuthToken && !snap.refresh_token.empty()) {
+        if (force_refresh_token()) {
+            req.headers["Authorization"] = "Bearer " + config().access_token;
+            resp = http_.request(req);
+        }
+    }
     res.status_code = resp.status_code;
     if (!resp.ok()) {
         res.error = extract_api_error(resp);
@@ -1515,6 +1539,12 @@ DustApiResult DustApiClient::upload_file(const std::filesystem::path& file_path,
     up_req.body = std::move(mp_body);
 
     HttpResponse up_resp = http_.request(up_req);
+    if (up_resp.status_code == 401 && snap.auth_mode == AuthMode::OAuthToken && !snap.refresh_token.empty()) {
+        if (force_refresh_token()) {
+            up_req.headers["Authorization"] = "Bearer " + config().access_token;
+            up_resp = http_.request(up_req);
+        }
+    }
     res.status_code = up_resp.status_code;
     if (!up_resp.ok()) {
         res.error = extract_api_error(up_resp);

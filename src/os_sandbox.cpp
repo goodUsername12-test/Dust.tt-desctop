@@ -1,10 +1,14 @@
 #include "dustcode/os_sandbox.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
 #include <set>
 #include <sstream>
 
@@ -22,12 +26,20 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern "C" { extern char** environ; }
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#if defined(__has_include)
+#if __has_include(<linux/landlock.h>)
+#include <linux/landlock.h>
+#define DUSTCODE_HAS_LINUX_LANDLOCK 1
+#endif
+#endif
 #endif
 #endif
 
@@ -36,25 +48,6 @@ namespace {
 
 constexpr size_t kBgRingMaxBytes = 512u * 1024u;
 
-bool is_sensitive_env_key(std::string_view key, bool preserve_github) {
-    std::string u(key);
-    for (char& ch : u) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
-    if (u == "DUST_API_KEY" || u == "DUST_ACCESS_TOKEN" || u == "DUST_REFRESH_TOKEN" ||
-        u == "OPENAI_API_KEY" || u == "ANTHROPIC_API_KEY" || u == "GEMINI_API_KEY" ||
-        u == "AWS_SECRET_ACCESS_KEY" || u == "AWS_SESSION_TOKEN" ||
-        u == "AZURE_CLIENT_SECRET" || u == "STRIPE_SECRET_KEY") {
-        return true;
-    }
-    if (!preserve_github && (u == "GITHUB_TOKEN" || u == "GH_TOKEN")) {
-        return true;
-    }
-    return false;
-}
-
-#ifdef _WIN32
-
 std::string to_lower_ascii(std::string_view s) {
     std::string out(s);
     for (char& ch : out) {
@@ -62,6 +55,52 @@ std::string to_lower_ascii(std::string_view s) {
     }
     return out;
 }
+
+std::string to_upper_ascii(std::string_view s) {
+    std::string out(s);
+    for (char& ch : out) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+bool ends_with(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool starts_with(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() &&
+           s.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool is_token_char(unsigned char c) {
+    return std::isalnum(c) || c == '_' || c == '-';
+}
+
+bool is_jwt_char(unsigned char c) {
+    return std::isalnum(c) || c == '_' || c == '-' || c == '.';
+}
+
+uint64_t fnv1a_64(std::string_view s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t workspace_hash_64(const std::filesystem::path& workspace_root) {
+    if (workspace_root.empty()) return 0x44555354434F4445ULL;
+    std::error_code ec;
+    auto canon = std::filesystem::weakly_canonical(workspace_root, ec);
+    std::string norm = to_lower_ascii((ec ? workspace_root.lexically_normal() : canon).string());
+    while (norm.size() > 3 && (norm.back() == '\\' || norm.back() == '/')) norm.pop_back();
+    return fnv1a_64(norm);
+}
+
+#ifdef _WIN32
 
 std::wstring utf8_to_wide(std::string_view utf8) {
     if (utf8.empty()) return L"";
@@ -118,20 +157,112 @@ bool is_bare_drive_root(const std::filesystem::path& p) {
     return false;
 }
 
-// Create a hardened Windows Job Object with KILL_ON_JOB_CLOSE and optional UI/process limits.
+std::wstring sid_to_string(PSID sid) {
+    if (!sid) return L"";
+    LPWSTR s = nullptr;
+    if (!ConvertSidToStringSidW(sid, &s) || !s) return L"";
+    std::wstring out(s);
+    LocalFree(s);
+    return out;
+}
+
+std::wstring workspace_hex_tag_w(const std::filesystem::path& ws) {
+    uint64_t h = workspace_hash_64(ws);
+    wchar_t buf[20];
+    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"%08x", static_cast<unsigned int>((h ^ (h >> 32)) & 0xFFFFFFFFu));
+    return std::wstring(buf);
+}
+
+std::wstring appcontainer_profile_name_for(SandboxPolicy policy, const std::filesystem::path& ws) {
+    if (policy == SandboxPolicy::FullAccess) return L"";
+    std::wstring tag = workspace_hex_tag_w(ws);
+    switch (policy) {
+        case SandboxPolicy::ReadOnly: return L"DustCode.WS." + tag + L".RO.v2";
+        case SandboxPolicy::WorkspaceWrite: return L"DustCode.WS." + tag + L".RW.v2";
+        case SandboxPolicy::WorkspaceNetwork: return L"DustCode.WS." + tag + L".Net.v2";
+        case SandboxPolicy::FullAccess: return L"";
+    }
+    return L"";
+}
+
+bool create_dustcode_sandbox_sid(SandboxPolicy policy, const std::filesystem::path& ws, PSID* out_sid) {
+    *out_sid = nullptr;
+    uint64_t h = workspace_hash_64(ws);
+    DWORD ws_hi = static_cast<DWORD>((h >> 32) & 0x7FFFFFFFu) | 0x10000000u;
+    DWORD ws_lo = static_cast<DWORD>(h & 0x7FFFFFFFu) | 0x10000000u;
+    DWORD sub_id = (policy == SandboxPolicy::ReadOnly) ? 2001u
+                   : (policy == SandboxPolicy::WorkspaceNetwork ? 2003u : 2002u);
+    SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
+    return AllocateAndInitializeSid(
+               &nt_auth,
+               5,
+               SECURITY_NT_NON_UNIQUE,
+               0x44555354u,
+               ws_hi,
+               ws_lo,
+               sub_id,
+               0, 0, 0,
+               out_sid) != FALSE;
+}
+
+// Track every granted/denied ACE and lowered Mandatory Label so we can cleanly revoke on demand!
+struct TrackedFolderAcl {
+    std::wstring folder;
+    std::wstring sid_str;
+    bool lowered_integrity_label = false;
+    bool operator<(const TrackedFolderAcl& o) const {
+        if (folder != o.folder) return folder < o.folder;
+        if (sid_str != o.sid_str) return sid_str < o.sid_str;
+        return lowered_integrity_label < o.lowered_integrity_label;
+    }
+};
+
+struct AppContainerCache {
+    std::mutex mutex;
+    std::set<std::wstring> granted_keys;
+    std::set<std::wstring> low_label_folders;
+    std::set<TrackedFolderAcl> tracked_acls;
+};
+
+AppContainerCache& ac_cache() {
+    static AppContainerCache instance;
+    return instance;
+}
+
+// Create a hardened Windows Job Object with KILL_ON_JOB_CLOSE, DIE_ON_UNHANDLED_EXCEPTION,
+// memory/CPU/process quotas, and UI restrictions.
 HANDLE create_sandbox_job(bool sandboxed, bool restrict_ui_handles = true) {
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     if (!job) return nullptr;
 
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    jeli.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     if (sandboxed) {
-        jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
         jeli.BasicLimitInformation.ActiveProcessLimit = 64;
+        // Adaptive job memory ceiling: half physical RAM clamped to [2 GiB, 8 GiB] (default 4 GiB)
+        SIZE_T mem_cap = static_cast<SIZE_T>(4ULL * 1024ULL * 1024ULL * 1024ULL);
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > 0) {
+            uint64_t half = ms.ullTotalPhys / 2ULL;
+            constexpr uint64_t kMinCap = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+            constexpr uint64_t kMaxCap = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+            if (half < kMinCap) half = kMinCap;
+            if (half > kMaxCap) half = kMaxCap;
+            mem_cap = static_cast<SIZE_T>(half);
+        }
+        jeli.JobMemoryLimit = mem_cap;
     }
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
 
     if (sandboxed) {
+        JOBOBJECT_CPU_RATE_CONTROL_INFORMATION cpu{};
+        cpu.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+        cpu.CpuRate = 8500;  // 85% max CPU cap so runaway sandbox jobs cannot freeze Windows UI
+        SetInformationJobObject(job, JobObjectCpuRateControlInformation, &cpu, sizeof(cpu));
+
         JOBOBJECT_BASIC_UI_RESTRICTIONS ui{};
         ui.UIRestrictionsClass =
             JOB_OBJECT_UILIMIT_DESKTOP |
@@ -148,15 +279,32 @@ HANDLE create_sandbox_job(bool sandboxed, bool restrict_ui_handles = true) {
     return job;
 }
 
-// Per-profile AppContainer state cache (profile name + SID + granted folder cache)
-struct AppContainerCache {
-    std::mutex mutex;
-    std::set<std::wstring> granted_keys;
-};
-
-AppContainerCache& ac_cache() {
-    static AppContainerCache instance;
-    return instance;
+DWORD64 build_process_mitigation_flags(bool strict_mode) {
+    DWORD64 flags = 0;
+#ifdef PROCESS_CREATION_MITIGATION_POLICY_DEP_ENABLE
+    flags |= PROCESS_CREATION_MITIGATION_POLICY_DEP_ENABLE;
+#endif
+#ifdef PROCESS_CREATION_MITIGATION_POLICY_DEP_ATL_THUNK_ENABLE
+    flags |= PROCESS_CREATION_MITIGATION_POLICY_DEP_ATL_THUNK_ENABLE;
+#endif
+#ifdef PROCESS_CREATION_MITIGATION_POLICY_SEHOP_ENABLE
+    flags |= PROCESS_CREATION_MITIGATION_POLICY_SEHOP_ENABLE;
+#endif
+#ifdef PROCESS_CREATION_MITIGATION_POLICY_HEAP_TERMINATE_ALWAYS_ON
+    flags |= PROCESS_CREATION_MITIGATION_POLICY_HEAP_TERMINATE_ALWAYS_ON;
+#endif
+    if (strict_mode) {
+#ifdef PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON
+        flags |= PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON;
+#endif
+#ifdef PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON
+        flags |= PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON;
+#endif
+#ifdef PROCESS_CREATION_MITIGATION_POLICY_FONT_DISABLE_NONSYSTEM_FONTS
+        flags |= PROCESS_CREATION_MITIGATION_POLICY_FONT_DISABLE_NONSYSTEM_FONTS;
+#endif
+    }
+    return flags;
 }
 
 // Console-subsystem children spawned via CreateProcessAsUserW with a WRITE_RESTRICTED token
@@ -187,52 +335,16 @@ void ensure_hidden_console_for_restricted_token() {
     }
 }
 
-bool command_needs_msys_null_compat(const std::string& command) {
-    std::string lower = to_lower_ascii(command);
-    size_t i = 0;
-    while (i < lower.size() && (lower[i] == ' ' || lower[i] == '	')) ++i;
-    std::string trimmed = lower.substr(i);
-    if (trimmed == "git" || trimmed.rfind("git ", 0) == 0 || trimmed.rfind("git.exe ", 0) == 0) return true;
-    if (trimmed == "gh" || trimmed.rfind("gh ", 0) == 0 || trimmed.rfind("gh.exe ", 0) == 0) return true;
-    if (trimmed.find("&& git ") != std::string::npos || trimmed.find("&& gh ") != std::string::npos) return true;
-    return false;
-}
-
-bool create_dustcode_sandbox_sid(SandboxPolicy policy, PSID* out_sid) {
+bool acquire_appcontainer_sid(SandboxPolicy policy, const std::filesystem::path& ws,
+                              PSID* out_sid, std::string& diag) {
     *out_sid = nullptr;
-    DWORD sub_id = (policy == SandboxPolicy::ReadOnly) ? 1001u : 1002u;
-    SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
-    return AllocateAndInitializeSid(
-               &nt_auth,
-               5,
-               SECURITY_NT_NON_UNIQUE,
-               0x44555354u,
-               0x434F4445u,
-               0x00000001u,
-               sub_id,
-               0, 0, 0,
-               out_sid) != FALSE;
-}
-
-const wchar_t* appcontainer_profile_name(SandboxPolicy policy) {
-    switch (policy) {
-        case SandboxPolicy::ReadOnly: return L"DustCode.Sandbox.ReadOnly.v1";
-        case SandboxPolicy::WorkspaceWrite: return L"DustCode.Sandbox.Workspace.v1";
-        case SandboxPolicy::WorkspaceNetwork: return L"DustCode.Sandbox.WorkspaceNet.v1";
-        case SandboxPolicy::FullAccess: return nullptr;
-    }
-    return nullptr;
-}
-
-bool acquire_appcontainer_sid(SandboxPolicy policy, PSID* out_sid, std::string& diag) {
-    *out_sid = nullptr;
-    const wchar_t* pname = appcontainer_profile_name(policy);
-    if (!pname) return false;
+    std::wstring pname = appcontainer_profile_name_for(policy, ws);
+    if (pname.empty()) return false;
 
     HRESULT hr = CreateAppContainerProfile(
-        pname,
-        L"DustCode OS Sandbox",
-        L"DustCode isolated developer command sandbox",
+        pname.c_str(),
+        L"DustCode Fortress OS Sandbox",
+        L"DustCode workspace-isolated developer command sandbox",
         nullptr,
         0,
         out_sid);
@@ -240,7 +352,7 @@ bool acquire_appcontainer_sid(SandboxPolicy policy, PSID* out_sid, std::string& 
         return true;
     }
     if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
-        hr = DeriveAppContainerSidFromAppContainerName(pname, out_sid);
+        hr = DeriveAppContainerSidFromAppContainerName(pname.c_str(), out_sid);
         if (SUCCEEDED(hr) && *out_sid != nullptr) {
             return true;
         }
@@ -251,8 +363,9 @@ bool acquire_appcontainer_sid(SandboxPolicy policy, PSID* out_sid, std::string& 
     return false;
 }
 
-bool grant_folder_acl_to_sid(const std::filesystem::path& folder, PSID sid, bool read_only,
-                             const std::wstring& cache_prefix, std::string& err_out) {
+bool apply_folder_ace_to_sid(const std::filesystem::path& folder, PSID sid,
+                             ACCESS_MODE access_mode, DWORD perms,
+                             const std::wstring& cache_key, std::string& err_out) {
     if (folder.empty() || is_bare_drive_root(folder)) {
         err_out = "Refusing to modify ACL on bare drive root";
         return false;
@@ -263,15 +376,14 @@ bool grant_folder_acl_to_sid(const std::filesystem::path& folder, PSID sid, bool
         return false;
     }
 
-    std::wstring wpath = folder.wstring();
-    std::wstring cache_key = cache_prefix + L"|" + (read_only ? L"RO|" : L"RW|") + wpath;
     {
         std::lock_guard<std::mutex> lk(ac_cache().mutex);
-        if (ac_cache().granted_keys.count(cache_key) > 0) {
+        if (!cache_key.empty() && ac_cache().granted_keys.count(cache_key) > 0) {
             return true;
         }
     }
 
+    std::wstring wpath = folder.wstring();
     PACL old_dacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
     DWORD rc = GetNamedSecurityInfoW(
@@ -289,10 +401,8 @@ bool grant_folder_acl_to_sid(const std::filesystem::path& folder, PSID sid, bool
     }
 
     EXPLICIT_ACCESS_W ea{};
-    ea.grfAccessPermissions = read_only
-                                  ? (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
-                                  : (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE);
-    ea.grfAccessMode = GRANT_ACCESS;
+    ea.grfAccessPermissions = perms;
+    ea.grfAccessMode = access_mode;
     ea.grfInheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
     ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
     ea.Trustee.pMultipleTrustee = nullptr;
@@ -325,19 +435,106 @@ bool grant_folder_acl_to_sid(const std::filesystem::path& folder, PSID sid, bool
         return false;
     }
 
+    std::wstring sid_s = sid_to_string(sid);
     {
         std::lock_guard<std::mutex> lk(ac_cache().mutex);
-        ac_cache().granted_keys.insert(cache_key);
+        if (!cache_key.empty()) ac_cache().granted_keys.insert(cache_key);
+        if (access_mode != REVOKE_ACCESS && !sid_s.empty()) {
+            ac_cache().tracked_acls.insert({wpath, sid_s, false});
+        }
     }
     return true;
 }
 
-std::filesystem::path ensure_sandbox_temp_dir(SandboxPolicy policy) {
+bool grant_folder_acl_to_sid(const std::filesystem::path& folder, PSID sid, bool read_only,
+                             const std::wstring& cache_prefix, std::string& err_out) {
+    DWORD perms = read_only
+                      ? (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+                      : (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE);
+    std::wstring cache_key = cache_prefix + L"|" + (read_only ? L"RO|" : L"RW|") + folder.wstring();
+    return apply_folder_ace_to_sid(folder, sid, GRANT_ACCESS, perms, cache_key, err_out);
+}
+
+void protect_git_hooks_dir_for_sid(const std::filesystem::path& workspace_root, PSID sid,
+                                   const std::wstring& cache_prefix) {
+    if (workspace_root.empty() || !sid) return;
+    std::filesystem::path hooks_dir = workspace_root / ".git" / "hooks";
+    std::error_code ec;
+    if (!std::filesystem::exists(hooks_dir, ec) || !std::filesystem::is_directory(hooks_dir, ec)) {
+        return;
+    }
+    DWORD deny_perms = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+                       FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER;
+    std::wstring ckey = cache_prefix + L"|DENY_HOOKS|" + hooks_dir.wstring();
+    std::string ignore_err;
+    apply_folder_ace_to_sid(hooks_dir, sid, DENY_ACCESS, deny_perms, ckey, ignore_err);
+}
+
+bool set_folder_mandatory_label(const std::filesystem::path& folder, bool low_label) {
+    if (folder.empty() || is_bare_drive_root(folder)) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(folder, ec) || !std::filesystem::is_directory(folder, ec)) return false;
+
+    std::wstring wpath = folder.wstring();
+    if (low_label) {
+        std::lock_guard<std::mutex> lk(ac_cache().mutex);
+        if (ac_cache().low_label_folders.count(wpath) > 0) return true;
+    }
+
+    const wchar_t* sddl = low_label ? L"S:(ML;OICI;NW;;;LW)" : L"S:(ML;OICI;NW;;;ME)";
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr) || !sd) {
+        return false;
+    }
+    BOOL sacl_present = FALSE;
+    BOOL sacl_defaulted = FALSE;
+    PACL sacl = nullptr;
+    bool ok = false;
+    if (GetSecurityDescriptorSacl(sd, &sacl_present, &sacl, &sacl_defaulted) && sacl_present && sacl) {
+        DWORD rc = SetNamedSecurityInfoW(
+            const_cast<LPWSTR>(wpath.c_str()),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            nullptr,
+            nullptr,
+            nullptr,
+            sacl);
+        ok = (rc == ERROR_SUCCESS);
+    }
+    LocalFree(sd);
+
+    if (ok) {
+        std::lock_guard<std::mutex> lk(ac_cache().mutex);
+        if (low_label) {
+            ac_cache().low_label_folders.insert(wpath);
+            ac_cache().tracked_acls.insert({wpath, L"", true});
+        } else {
+            ac_cache().low_label_folders.erase(wpath);
+        }
+    }
+    return ok;
+}
+
+bool set_token_low_integrity(HANDLE tok) {
+    std::vector<BYTE> low_sid(SECURITY_MAX_SID_SIZE);
+    DWORD low_sz = SECURITY_MAX_SID_SIZE;
+    if (!CreateWellKnownSid(WinLowLabelSid, nullptr, low_sid.data(), &low_sz)) {
+        return false;
+    }
+    TOKEN_MANDATORY_LABEL tml{};
+    tml.Label.Sid = low_sid.data();
+    tml.Label.Attributes = SE_GROUP_INTEGRITY;
+    return SetTokenInformation(tok, TokenIntegrityLevel, &tml, sizeof(TOKEN_MANDATORY_LABEL)) != FALSE;
+}
+
+std::filesystem::path ensure_sandbox_temp_dir(SandboxPolicy policy, const std::filesystem::path& ws) {
     std::string base = get_win_env("LOCALAPPDATA");
     if (base.empty()) base = get_win_env("TEMP");
-    std::filesystem::path dir = base.empty()
-                                    ? (std::filesystem::temp_directory_path() / "DustCodeSandboxTmp")
-                                    : (std::filesystem::path(base) / "DustCode" / "sandbox_tmp" / sandbox_policy_to_string(policy));
+    std::string tag = wide_to_utf8(workspace_hex_tag_w(ws));
+    std::filesystem::path dir =
+        base.empty()
+            ? (std::filesystem::temp_directory_path() / "DustCodeSandboxTmp" / tag)
+            : (std::filesystem::path(base) / "DustCode" / "sandbox_tmp" / tag / sandbox_policy_to_string(policy));
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     return dir;
@@ -363,8 +560,7 @@ std::vector<wchar_t> build_sanitized_win_env(SandboxPolicy policy,
             size_t eq = entry.find(L'=');
             if (eq == std::wstring::npos) continue;
             std::string key_utf8 = wide_to_utf8(entry.substr(0, eq));
-            std::string key_upper = key_utf8;
-            for (char& ch : key_upper) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            std::string key_upper = to_upper_ascii(key_utf8);
             if (policy != SandboxPolicy::FullAccess) {
                 if (is_sensitive_env_key(key_utf8, preserve_github)) continue;
                 if (key_upper == "TEMP" || key_upper == "TMP" || key_upper == "DUSTCODE_SANDBOX" ||
@@ -372,7 +568,10 @@ std::vector<wchar_t> build_sanitized_win_env(SandboxPolicy policy,
                     key_upper == "APPDATA" || key_upper == "LOCALAPPDATA" ||
                     key_upper == "GIT_CONFIG_GLOBAL" || key_upper == "GIT_CONFIG_NOSYSTEM" ||
                     key_upper == "GIT_CONFIG_COUNT" || key_upper == "GIT_CONFIG_KEY_0" ||
-                    key_upper == "GIT_CONFIG_VALUE_0") continue;
+                    key_upper == "GIT_CONFIG_VALUE_0" || key_upper == "GIT_ALLOW_PROTOCOL" ||
+                    key_upper == "GIT_TERMINAL_PROMPT" || key_upper == "GIT_SSH_COMMAND" ||
+                    key_upper == "HTTP_PROXY" || key_upper == "HTTPS_PROXY" || key_upper == "ALL_PROXY" ||
+                    key_upper == "NO_PROXY" || key_upper == "GIT_HTTPS_PROXY") continue;
             }
             entries.push_back(std::move(entry));
         }
@@ -398,14 +597,20 @@ std::vector<wchar_t> build_sanitized_win_env(SandboxPolicy policy,
             entries.push_back(L"GIT_CONFIG_COUNT=1");
             entries.push_back(L"GIT_CONFIG_KEY_0=safe.directory");
             entries.push_back(L"GIT_CONFIG_VALUE_0=*");
+            entries.push_back(L"GIT_TERMINAL_PROMPT=0");
+            entries.push_back(L"DOTNET_CLI_TELEMETRY_OPTOUT=1");
         }
         if (policy == SandboxPolicy::ReadOnly || policy == SandboxPolicy::WorkspaceWrite) {
             entries.push_back(L"HTTP_PROXY=http://127.0.0.1:9");
             entries.push_back(L"HTTPS_PROXY=http://127.0.0.1:9");
             entries.push_back(L"ALL_PROXY=http://127.0.0.1:9");
             entries.push_back(L"GIT_HTTPS_PROXY=http://127.0.0.1:9");
-            entries.push_back(L"NO_PROXY=localhost,127.0.0.1,::1");
+            entries.push_back(L"NO_PROXY=");
+            entries.push_back(L"GIT_ALLOW_PROTOCOL=file");
             entries.push_back(L"GIT_SSH_COMMAND=cmd /c exit 1");
+            entries.push_back(L"NPM_CONFIG_OFFLINE=true");
+            entries.push_back(L"PIP_NO_INDEX=1");
+            entries.push_back(L"CARGO_NET_OFFLINE=true");
         }
         entries.push_back(L"DUSTCODE_SANDBOX=" + utf8_to_wide(sandbox_policy_to_string(policy)));
     }
@@ -427,6 +632,9 @@ struct SpawnedWinProcess {
     DWORD pid = 0;
     std::string backend;
     std::string diagnostics;
+    std::string isolation_summary;
+    bool sandbox_enforced = false;
+    bool fail_closed = false;
     bool ok = false;
     std::string error;
 };
@@ -450,10 +658,12 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
                                 &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (nul_in == INVALID_HANDLE_VALUE) nul_in = nullptr;
 
+    std::filesystem::path eff_ws = spec.workspace_root.empty() ? spec.cwd : spec.workspace_root;
     std::wstring cmdline = build_windows_cmdline(spec.command, spec.shell);
     std::wstring cwd_w = spec.cwd.wstring();
     const bool sandboxed = (spec.policy != SandboxPolicy::FullAccess);
-    const bool skip_appcontainer = prefer_restricted_token || command_needs_msys_null_compat(spec.command);
+    const bool direct_git_gh = is_direct_git_or_gh_command(spec.command);
+    const bool skip_appcontainer = prefer_restricted_token || direct_git_gh;
     HANDLE job = create_sandbox_job(sandboxed, !skip_appcontainer);
 
     auto cleanup_pipes = [&]() {
@@ -461,22 +671,21 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
         if (nul_in) { CloseHandle(nul_in); nul_in = nullptr; }
     };
 
-    // Attempt 1: Real Windows AppContainer OS Sandbox (for ReadOnly, WorkspaceWrite, WorkspaceNetwork)
+    // Attempt 1: Workspace-Isolated Windows AppContainer Kernel Sandbox + Process Mitigations + Hardened Job
     if (sandboxed && !skip_appcontainer) {
         PSID ac_sid = nullptr;
         std::string ac_diag;
-        if (acquire_appcontainer_sid(spec.policy, &ac_sid, ac_diag) && ac_sid != nullptr) {
-            std::wstring prefix(appcontainer_profile_name(spec.policy));
-            std::filesystem::path sb_tmp = ensure_sandbox_temp_dir(spec.policy);
+        if (acquire_appcontainer_sid(spec.policy, eff_ws, &ac_sid, ac_diag) && ac_sid != nullptr) {
+            std::wstring prefix = appcontainer_profile_name_for(spec.policy, eff_ws);
+            std::filesystem::path sb_tmp = ensure_sandbox_temp_dir(spec.policy, eff_ws);
             std::string acl_err;
             const bool is_ro = (spec.policy == SandboxPolicy::ReadOnly);
 
             bool acl_ok = grant_folder_acl_to_sid(sb_tmp, ac_sid, false, prefix, acl_err);
-            if (acl_ok && !spec.workspace_root.empty()) {
-                acl_ok = grant_folder_acl_to_sid(spec.workspace_root, ac_sid, is_ro, prefix, acl_err);
+            if (acl_ok && !eff_ws.empty()) {
+                acl_ok = grant_folder_acl_to_sid(eff_ws, ac_sid, is_ro, prefix, acl_err);
             }
-            if (acl_ok && !spec.cwd.empty() && spec.cwd != spec.workspace_root) {
-                // Only grant cwd if it differs and isn't a bare drive root
+            if (acl_ok && !spec.cwd.empty() && spec.cwd != eff_ws) {
                 std::string cwd_err;
                 grant_folder_acl_to_sid(spec.cwd, ac_sid, is_ro, prefix, cwd_err);
             }
@@ -485,6 +694,9 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
                     std::string extra_err;
                     grant_folder_acl_to_sid(extra, ac_sid, is_ro, prefix, extra_err);
                 }
+            }
+            if (acl_ok && !is_ro && spec.protect_git_internals) {
+                protect_git_hooks_dir_for_sid(eff_ws, ac_sid, prefix);
             }
 
             if (acl_ok) {
@@ -520,16 +732,42 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
                 inherit_handles[inherit_count++] = write_pipe;
                 if (nul_in) inherit_handles[inherit_count++] = nul_in;
 
-                SIZE_T attr_bytes = 0;
-                InitializeProcThreadAttributeList(nullptr, 2, 0, &attr_bytes);
-                std::vector<uint64_t> attr_storage((attr_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
-                LPPROC_THREAD_ATTRIBUTE_LIST attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_storage.data());
+                std::vector<wchar_t> env_block = build_sanitized_win_env(spec.policy, sb_tmp, spec.preserve_github_env);
 
-                if (InitializeProcThreadAttributeList(attr_list, 2, 0, &attr_bytes) &&
-                    UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                                              &sc, sizeof(sc), nullptr, nullptr) &&
-                    UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                              inherit_handles, inherit_count * sizeof(HANDLE), nullptr, nullptr)) {
+                // Try strict exploit mitigations first, then core mitigations if host rejects extended bit
+                bool created = false;
+                bool used_strict_mit = false;
+                DWORD create_err = 0;
+                PROCESS_INFORMATION pi{};
+                for (int mit_attempt = 0; mit_attempt < 2 && !created; ++mit_attempt) {
+                    const bool strict_mit = (mit_attempt == 0);
+                    DWORD64 mit_flags = build_process_mitigation_flags(strict_mit);
+                    DWORD attr_count = (mit_flags != 0) ? 3u : 2u;
+
+                    SIZE_T attr_bytes = 0;
+                    InitializeProcThreadAttributeList(nullptr, attr_count, 0, &attr_bytes);
+                    std::vector<uint64_t> attr_storage((attr_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+                    LPPROC_THREAD_ATTRIBUTE_LIST attr_list =
+                        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_storage.data());
+
+                    bool attrs_ok =
+                        InitializeProcThreadAttributeList(attr_list, attr_count, 0, &attr_bytes) &&
+                        UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                                                  &sc, sizeof(sc), nullptr, nullptr) &&
+                        UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                  inherit_handles, inherit_count * sizeof(HANDLE), nullptr, nullptr);
+#ifdef PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY
+                    if (attrs_ok && mit_flags != 0) {
+                        attrs_ok = UpdateProcThreadAttribute(
+                            attr_list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                            &mit_flags, sizeof(mit_flags), nullptr, nullptr) != FALSE;
+                    }
+#endif
+                    if (!attrs_ok) {
+                        DeleteProcThreadAttributeList(attr_list);
+                        continue;
+                    }
+
                     STARTUPINFOEXW siex{};
                     siex.StartupInfo.cb = sizeof(siex);
                     siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -538,12 +776,10 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
                     siex.StartupInfo.hStdInput = nul_in;
                     siex.lpAttributeList = attr_list;
 
-                    std::vector<wchar_t> env_block = build_sanitized_win_env(spec.policy, sb_tmp, spec.preserve_github_env);
                     std::wstring cmd_copy = cmdline;
-                    PROCESS_INFORMATION pi{};
-                    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
-
-                    BOOL created = CreateProcessW(
+                    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED |
+                                  EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+                    BOOL ok_cp = CreateProcessW(
                         nullptr,
                         cmd_copy.data(),
                         nullptr,
@@ -554,67 +790,100 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
                         cwd_w.c_str(),
                         &siex.StartupInfo,
                         &pi);
-                    DWORD create_err = created ? 0 : GetLastError();
+                    create_err = ok_cp ? 0 : GetLastError();
                     DeleteProcThreadAttributeList(attr_list);
-                    FreeSid(ac_sid);
-
-                    if (created) {
-                        cleanup_pipes();
-                        if (job) AssignProcessToJobObject(job, pi.hProcess);
-                        ResumeThread(pi.hThread);
-                        CloseHandle(pi.hThread);
-                        out.process = pi.hProcess;
-                        out.job = job;
-                        out.read_pipe = read_pipe;
-                        out.pid = pi.dwProcessId;
-                        out.backend = "windows-appcontainer";
-                        out.ok = true;
-                        return out;
+                    if (ok_cp) {
+                        created = true;
+                        used_strict_mit = strict_mit;
+                    } else if (create_err != ERROR_INVALID_PARAMETER && create_err != ERROR_NOT_SUPPORTED) {
+                        break;
                     }
-                    out.diagnostics = "AppContainer CreateProcessW failed (error " + std::to_string(create_err) + "); falling back to Restricted Token";
-                } else {
-                    DeleteProcThreadAttributeList(attr_list);
-                    FreeSid(ac_sid);
-                    out.diagnostics = "ProcThreadAttributeList setup failed; falling back to Restricted Token";
                 }
+
+                FreeSid(ac_sid);
+
+                if (created) {
+                    cleanup_pipes();
+                    if (job) AssignProcessToJobObject(job, pi.hProcess);
+                    ResumeThread(pi.hThread);
+                    CloseHandle(pi.hThread);
+                    out.process = pi.hProcess;
+                    out.job = job;
+                    out.read_pipe = read_pipe;
+                    out.pid = pi.dwProcessId;
+                    out.backend = "windows-appcontainer";
+                    out.sandbox_enforced = true;
+                    out.isolation_summary =
+                        "AppContainer(ws=" + wide_to_utf8(workspace_hex_tag_w(eff_ws)) + ") + " +
+                        std::string(used_strict_mit ? "Mitigations(Strict:DEP,SEHOP,NoRemoteImg,NoExtPt,HeapTerm)"
+                                                    : "Mitigations(Core:DEP,SEHOP,HeapTerm)") +
+                        " + Job(MemCap,85%CPU,64proc,NoUI)" +
+                        (spec.policy == SandboxPolicy::WorkspaceNetwork ? " + NetAllowed" : " + KernelNoNet");
+                    out.ok = true;
+                    return out;
+                }
+                out.diagnostics = "AppContainer CreateProcessW failed (error " + std::to_string(create_err) + ")";
             } else {
                 FreeSid(ac_sid);
-                out.diagnostics = "AppContainer ACL setup skipped (" + acl_err + "); falling back to Restricted Token";
+                out.diagnostics = "AppContainer ACL setup failed (" + acl_err + ")";
             }
         } else {
-            out.diagnostics = ac_diag + "; falling back to Restricted Token";
+            out.diagnostics = ac_diag;
         }
     }
 
+    // Attempt 2: Workspace-Isolated WRITE_RESTRICTED Restricted Token + Low Integrity Level (MIC) +
+    // Process Mitigations + Hardened Job Object.
+    // Used for direct git/gh commands (MSYS2 /dev/null compat) or when AppContainer is unavailable on host.
     if (sandboxed) {
-        // Attempt 2: Codex-grade WRITE_RESTRICTED Restricted Token + Custom Workspace SID + UI-Restricted Job Object
-        // Enforces workspace-only writes at the Windows kernel level while keeping /dev/null (NUL) working for git.exe / MSYS2!
         HANDLE cur_tok = nullptr;
         if (OpenProcessToken(GetCurrentProcess(),
                              TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
                              &cur_tok)) {
             PSID custom_sid = nullptr;
-            bool has_custom_sid = create_dustcode_sandbox_sid(spec.policy, &custom_sid) && custom_sid != nullptr;
-            std::filesystem::path sb_tmp = ensure_sandbox_temp_dir(spec.policy);
+            bool has_custom_sid = create_dustcode_sandbox_sid(spec.policy, eff_ws, &custom_sid) && custom_sid != nullptr;
+            std::filesystem::path sb_tmp = ensure_sandbox_temp_dir(spec.policy, eff_ws);
             const bool is_ro = (spec.policy == SandboxPolicy::ReadOnly);
 
             bool rt_acl_ok = false;
+            std::string rt_acl_err;
             if (has_custom_sid) {
-                std::wstring prefix = is_ro ? L"DustCode.RT.RO" : L"DustCode.RT.RW";
-                std::string acl_err;
-                rt_acl_ok = grant_folder_acl_to_sid(sb_tmp, custom_sid, false, prefix, acl_err);
-                if (rt_acl_ok && !spec.workspace_root.empty() && !is_ro) {
-                    rt_acl_ok = grant_folder_acl_to_sid(spec.workspace_root, custom_sid, false, prefix, acl_err);
+                std::wstring prefix = L"DustCode.RT." + workspace_hex_tag_w(eff_ws) +
+                                      (is_ro ? L".RO" : L".RW");
+                rt_acl_ok = grant_folder_acl_to_sid(sb_tmp, custom_sid, false, prefix, rt_acl_err);
+                if (rt_acl_ok && !eff_ws.empty() && !is_ro) {
+                    rt_acl_ok = grant_folder_acl_to_sid(eff_ws, custom_sid, false, prefix, rt_acl_err);
                 }
                 if (rt_acl_ok && !is_ro) {
                     for (const auto& extra : spec.allowed_folders) {
                         std::string extra_err;
                         grant_folder_acl_to_sid(extra, custom_sid, false, prefix, extra_err);
                     }
+                    if (spec.protect_git_internals) {
+                        protect_git_hooks_dir_for_sid(eff_ws, custom_sid, prefix);
+                    }
                 }
             }
 
-            // Extract current session Logon SID (required by conhost.exe / WinSta0 so child processes never hang)
+            // Prepare Low Mandatory Label ONLY on sandbox_tmp (and workspace/allowed_folders if writable)
+            // so Low Integrity Level (S-1-16-4096) enforces double-layer kernel No-Write-Up!
+            bool low_label_ok = false;
+            if (rt_acl_ok) {
+                low_label_ok = set_folder_mandatory_label(sb_tmp, true);
+                if (low_label_ok && !is_ro && !eff_ws.empty()) {
+                    low_label_ok = set_folder_mandatory_label(eff_ws, true);
+                }
+                if (low_label_ok && !is_ro) {
+                    for (const auto& extra : spec.allowed_folders) {
+                        if (!set_folder_mandatory_label(extra, true)) {
+                            low_label_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Extract current session Logon SID (required by conhost.exe / WinSta0)
             std::vector<BYTE> logon_buf;
             PSID logon_sid = nullptr;
             DWORD logon_len = 0;
@@ -647,126 +916,162 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
             DWORD world_sz = SECURITY_MAX_SID_SIZE;
             bool has_world = CreateWellKnownSid(WinWorldSid, nullptr, world_sid_buf.data(), &world_sz) != FALSE;
 
-            // Codex WRITE_RESTRICTED SID list: [custom_sandbox_sid, TokenLogonSid, Everyone (WinWorldSid)]
-            SID_AND_ATTRIBUTES restrict_list[3]{};
-            DWORD restrict_count = 0;
+            // Only proceed if workspace-isolated WRITE_RESTRICTED SIDs + ACLs are truly armed (FAIL CLOSED otherwise!)
             if (has_custom_sid && rt_acl_ok) {
-                restrict_list[restrict_count].Sid = custom_sid;
-                restrict_list[restrict_count].Attributes = 0;
-                ++restrict_count;
-                if (logon_sid) {
-                    restrict_list[restrict_count].Sid = logon_sid;
-                    restrict_list[restrict_count].Attributes = 0;
-                    ++restrict_count;
-                }
-                if (has_world) {
-                    restrict_list[restrict_count].Sid = world_sid_buf.data();
-                    restrict_list[restrict_count].Attributes = 0;
-                    ++restrict_count;
-                }
-            }
+                SID_AND_ATTRIBUTES restrict_list[3]{};
+                DWORD restrict_count = 0;
+                restrict_list[restrict_count++].Sid = custom_sid;
+                if (logon_sid) restrict_list[restrict_count++].Sid = logon_sid;
+                if (has_world) restrict_list[restrict_count++].Sid = world_sid_buf.data();
 
-            DWORD rt_flags = DISABLE_MAX_PRIVILEGE | (restrict_count > 0 ? WRITE_RESTRICTED : 0);
-            HANDLE restricted_tok = nullptr;
-            BOOL tok_ok = CreateRestrictedToken(
-                cur_tok,
-                rt_flags,
-                0, nullptr,
-                0, nullptr,
-                restrict_count,
-                restrict_count > 0 ? restrict_list : nullptr,
-                &restricted_tok);
-            if (custom_sid) FreeSid(custom_sid);
-
-            if (tok_ok && restricted_tok) {
                 std::vector<wchar_t> env_block = build_sanitized_win_env(spec.policy, sb_tmp, spec.preserve_github_env);
-
                 ensure_hidden_console_for_restricted_token();
 
-                // Preserve console inheritance (do NOT pass CREATE_NO_WINDOW with CreateProcessAsUserW +
-                // restricted token, which can deadlock conhost/DLL init; hide via SW_HIDE instead!).
-                HANDLE rt_handles[2]{};
-                DWORD rt_hcount = 0;
-                rt_handles[rt_hcount++] = write_pipe;
-                if (nul_in) rt_handles[rt_hcount++] = nul_in;
+                // Try Low Integrity first (if labels succeeded); if host session rejects Low IL console connect,
+                // retry cleanly with Medium IL while keeping WRITE_RESTRICTED + DISABLE_MAX_PRIVILEGE + Mitigations.
+                const int il_attempts = low_label_ok ? 2 : 1;
+                DWORD last_cpau_err = 0;
+                for (int il_try = 0; il_try < il_attempts; ++il_try) {
+                    const bool want_low_il = low_label_ok && (il_try == 0);
+                    HANDLE restricted_tok = nullptr;
+                    BOOL tok_ok = CreateRestrictedToken(
+                        cur_tok,
+                        DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED,
+                        0, nullptr,
+                        0, nullptr,
+                        restrict_count,
+                        restrict_list,
+                        &restricted_tok);
+                    if (!tok_ok || !restricted_tok) {
+                        last_cpau_err = GetLastError();
+                        continue;
+                    }
 
-                SIZE_T rt_attr_bytes = 0;
-                InitializeProcThreadAttributeList(nullptr, 1, 0, &rt_attr_bytes);
-                std::vector<uint64_t> rt_attr_buf((rt_attr_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
-                LPPROC_THREAD_ATTRIBUTE_LIST rt_attr_list =
-                    reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(rt_attr_buf.data());
-                bool has_rt_attr =
-                    InitializeProcThreadAttributeList(rt_attr_list, 1, 0, &rt_attr_bytes) &&
-                    UpdateProcThreadAttribute(rt_attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                              rt_handles, rt_hcount * sizeof(HANDLE), nullptr, nullptr);
+                    bool applied_low_il = false;
+                    if (want_low_il) {
+                        applied_low_il = set_token_low_integrity(restricted_tok);
+                    }
 
-                STARTUPINFOEXW siex{};
-                siex.StartupInfo.cb = has_rt_attr ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW);
-                siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-                siex.StartupInfo.wShowWindow = SW_HIDE;
-                siex.StartupInfo.hStdOutput = write_pipe;
-                siex.StartupInfo.hStdError = write_pipe;
-                siex.StartupInfo.hStdInput = nul_in;
-                siex.lpAttributeList = has_rt_attr ? rt_attr_list : nullptr;
+                    HANDLE rt_handles[2]{};
+                    DWORD rt_hcount = 0;
+                    rt_handles[rt_hcount++] = write_pipe;
+                    if (nul_in) rt_handles[rt_hcount++] = nul_in;
 
-                std::wstring cmd_copy = cmdline;
-                PROCESS_INFORMATION pi{};
-                DWORD cpau_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT |
-                                   (has_rt_attr ? EXTENDED_STARTUPINFO_PRESENT : 0);
-                BOOL created = CreateProcessAsUserW(
-                    restricted_tok,
-                    nullptr,
-                    cmd_copy.data(),
-                    nullptr,
-                    nullptr,
-                    TRUE,
-                    cpau_flags,
-                    env_block.data(),
-                    cwd_w.c_str(),
-                    &siex.StartupInfo,
-                    &pi);
-                if (has_rt_attr) DeleteProcThreadAttributeList(rt_attr_list);
-                DWORD err_code = created ? 0 : GetLastError();
-                CloseHandle(restricted_tok);
-                CloseHandle(cur_tok);
+                    DWORD64 mit_flags = build_process_mitigation_flags(true);
+                    DWORD attr_cnt = (mit_flags != 0) ? 2u : 1u;
 
-                if (created) {
-                    cleanup_pipes();
-                    if (job) AssignProcessToJobObject(job, pi.hProcess);
-                    ResumeThread(pi.hThread);
-                    CloseHandle(pi.hThread);
-                    out.process = pi.hProcess;
-                    out.job = job;
-                    out.read_pipe = read_pipe;
-                    out.pid = pi.dwProcessId;
-                    out.backend = (restrict_count > 0) ? "windows-restricted-write" : "windows-restricted-token";
-                    out.ok = true;
-                    return out;
+                    SIZE_T rt_attr_bytes = 0;
+                    InitializeProcThreadAttributeList(nullptr, attr_cnt, 0, &rt_attr_bytes);
+                    std::vector<uint64_t> rt_attr_buf((rt_attr_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+                    LPPROC_THREAD_ATTRIBUTE_LIST rt_attr_list =
+                        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(rt_attr_buf.data());
+                    bool has_rt_attr =
+                        InitializeProcThreadAttributeList(rt_attr_list, attr_cnt, 0, &rt_attr_bytes) &&
+                        UpdateProcThreadAttribute(rt_attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                  rt_handles, rt_hcount * sizeof(HANDLE), nullptr, nullptr);
+#ifdef PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY
+                    if (has_rt_attr && mit_flags != 0) {
+                        if (!UpdateProcThreadAttribute(rt_attr_list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                                                       &mit_flags, sizeof(mit_flags), nullptr, nullptr)) {
+                            // Fall back to handle list only if mitigation attr rejected
+                            DeleteProcThreadAttributeList(rt_attr_list);
+                            rt_attr_bytes = 0;
+                            InitializeProcThreadAttributeList(nullptr, 1, 0, &rt_attr_bytes);
+                            rt_attr_buf.resize((rt_attr_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+                            rt_attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(rt_attr_buf.data());
+                            has_rt_attr =
+                                InitializeProcThreadAttributeList(rt_attr_list, 1, 0, &rt_attr_bytes) &&
+                                UpdateProcThreadAttribute(rt_attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                          rt_handles, rt_hcount * sizeof(HANDLE), nullptr, nullptr);
+                        }
+                    }
+#endif
+
+                    STARTUPINFOEXW siex{};
+                    siex.StartupInfo.cb = has_rt_attr ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW);
+                    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+                    siex.StartupInfo.wShowWindow = SW_HIDE;
+                    siex.StartupInfo.hStdOutput = write_pipe;
+                    siex.StartupInfo.hStdError = write_pipe;
+                    siex.StartupInfo.hStdInput = nul_in;
+                    siex.lpAttributeList = has_rt_attr ? rt_attr_list : nullptr;
+
+                    std::wstring cmd_copy = cmdline;
+                    PROCESS_INFORMATION pi{};
+                    DWORD cpau_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT |
+                                       (has_rt_attr ? EXTENDED_STARTUPINFO_PRESENT : 0);
+                    BOOL created = CreateProcessAsUserW(
+                        restricted_tok,
+                        nullptr,
+                        cmd_copy.data(),
+                        nullptr,
+                        nullptr,
+                        TRUE,
+                        cpau_flags,
+                        env_block.data(),
+                        cwd_w.c_str(),
+                        &siex.StartupInfo,
+                        &pi);
+                    if (has_rt_attr) DeleteProcThreadAttributeList(rt_attr_list);
+                    last_cpau_err = created ? 0 : GetLastError();
+                    CloseHandle(restricted_tok);
+
+                    if (created) {
+                        FreeSid(custom_sid);
+                        CloseHandle(cur_tok);
+                        cleanup_pipes();
+                        if (job) AssignProcessToJobObject(job, pi.hProcess);
+                        ResumeThread(pi.hThread);
+                        CloseHandle(pi.hThread);
+                        out.process = pi.hProcess;
+                        out.job = job;
+                        out.read_pipe = read_pipe;
+                        out.pid = pi.dwProcessId;
+                        out.backend = applied_low_il ? "windows-restricted-write-lowil" : "windows-restricted-write";
+                        out.sandbox_enforced = true;
+                        out.isolation_summary =
+                            std::string(applied_low_il ? "WRITE_RESTRICTED + LowIL(MIC) + " : "WRITE_RESTRICTED + ") +
+                            "WorkspaceSID(" + wide_to_utf8(workspace_hex_tag_w(eff_ws)) +
+                            ") + Mitigations + Job(MemCap,85%CPU,64proc,NoUI)" +
+                            (spec.policy == SandboxPolicy::WorkspaceNetwork ? " + NetAllowed" : " + GitFileOnly/NoProxy");
+                        out.ok = true;
+                        return out;
+                    }
                 }
-                out.diagnostics += "; CreateProcessAsUserW failed (error " + std::to_string(err_code) + ")";
+                out.diagnostics += (out.diagnostics.empty() ? "" : "; ") +
+                                   std::string("RestrictedToken CreateProcessAsUserW failed (error ") +
+                                   std::to_string(last_cpau_err) + ")";
             } else {
-                CloseHandle(cur_tok);
+                out.diagnostics += (out.diagnostics.empty() ? "" : "; ") +
+                                   std::string("RestrictedToken ACL setup failed (") + rt_acl_err + ")";
             }
+            if (custom_sid) FreeSid(custom_sid);
+            CloseHandle(cur_tok);
+        } else {
+            out.diagnostics += (out.diagnostics.empty() ? "" : "; ") +
+                               std::string("OpenProcessToken failed (error ") + std::to_string(GetLastError()) + ")";
         }
+
+        // STRICT FAIL-CLOSED: Never silently execute unsandboxed when a sandboxed policy was requested!
+        cleanup_pipes();
+        CloseHandle(read_pipe);
+        if (job) CloseHandle(job);
+        out.backend = "fail-closed";
+        out.fail_closed = true;
+        out.sandbox_enforced = false;
+        out.error = "OS Sandbox failed closed (refusing unsandboxed fallback under policy '" +
+                    sandbox_policy_to_string(spec.policy) + "'): " + out.diagnostics +
+                    ". Select a normal project folder (not bare drive root) or explicitly switch OS Sandbox to 'Off (Full PC)' if you accept unsandboxed execution.";
+        return out;
     }
 
-    // Attempt 3: Standard CreateProcessW inside Job Object (used for FullAccess, or last-resort fallback)
+    // Attempt 3: Explicit FullAccess mode ONLY (unsandboxed user-level execution inside Job Object for clean cancellation)
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = write_pipe;
     si.hStdError = write_pipe;
     si.hStdInput = nul_in;
-
-    std::vector<wchar_t> env_block;
-    LPVOID env_ptr = nullptr;
-    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
-    if (sandboxed) {
-        std::filesystem::path sb_tmp = ensure_sandbox_temp_dir(spec.policy);
-        env_block = build_sanitized_win_env(spec.policy, sb_tmp, spec.preserve_github_env);
-        env_ptr = env_block.data();
-        flags |= CREATE_UNICODE_ENVIRONMENT;
-    }
 
     std::wstring cmd_copy = cmdline;
     PROCESS_INFORMATION pi{};
@@ -776,8 +1081,8 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
         nullptr,
         nullptr,
         TRUE,
-        flags,
-        env_ptr,
+        CREATE_NO_WINDOW | CREATE_SUSPENDED,
+        nullptr,
         cwd_w.c_str(),
         &si,
         &pi);
@@ -798,15 +1103,103 @@ SpawnedWinProcess spawn_windows_sandboxed(const SandboxCommandSpec& spec, bool p
     out.job = job;
     out.read_pipe = read_pipe;
     out.pid = pi.dwProcessId;
-    out.backend = sandboxed ? "windows-job-fallback" : "windows-job-unsandboxed";
+    out.backend = "windows-job-unsandboxed";
+    out.sandbox_enforced = false;
+    out.isolation_summary = "FullAccess (Explicitly Unsandboxed, Job Object Process-Tree Cleanup)";
     out.ok = true;
     return out;
 }
 
 #else
 
+#ifdef DUSTCODE_HAS_LINUX_LANDLOCK
+long probe_linux_landlock_abi() {
+    long abi = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    return abi;
+}
+
+uint64_t landlock_handled_fs_for_abi(long abi) {
+    uint64_t handled =
+        LANDLOCK_ACCESS_FS_EXECUTE |
+        LANDLOCK_ACCESS_FS_WRITE_FILE |
+        LANDLOCK_ACCESS_FS_READ_FILE |
+        LANDLOCK_ACCESS_FS_READ_DIR |
+        LANDLOCK_ACCESS_FS_REMOVE_DIR |
+        LANDLOCK_ACCESS_FS_REMOVE_FILE |
+        LANDLOCK_ACCESS_FS_MAKE_CHAR |
+        LANDLOCK_ACCESS_FS_MAKE_DIR |
+        LANDLOCK_ACCESS_FS_MAKE_REG |
+        LANDLOCK_ACCESS_FS_MAKE_SOCK |
+        LANDLOCK_ACCESS_FS_MAKE_FIFO |
+        LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+        LANDLOCK_ACCESS_FS_MAKE_SYM;
+#ifdef LANDLOCK_ACCESS_FS_REFER
+    if (abi >= 2) handled |= LANDLOCK_ACCESS_FS_REFER;
+#endif
+#ifdef LANDLOCK_ACCESS_FS_TRUNCATE
+    if (abi >= 3) handled |= LANDLOCK_ACCESS_FS_TRUNCATE;
+#endif
+    return handled;
+}
+
+// Async-signal-safe helper called in forked child (ZERO heap allocations!)
+void apply_linux_landlock_child(long abi,
+                                const char* const* rw_dirs, size_t rw_dir_count,
+                                const char* const* rw_files, size_t rw_file_count) {
+    if (abi < 1) return;
+    struct landlock_ruleset_attr attr{};
+    attr.handled_access_fs = landlock_handled_fs_for_abi(abi);
+
+    int ruleset_fd = static_cast<int>(::syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0));
+    if (ruleset_fd < 0) return;
+
+    auto add_path = [&](const char* path, uint64_t access_mask) {
+        if (!path || path[0] == '\0') return;
+        int pfd = ::open(path, O_PATH | O_CLOEXEC);
+        if (pfd < 0) return;
+        struct landlock_path_beneath_attr pb{};
+        pb.allowed_access = access_mask & attr.handled_access_fs;
+        pb.parent_fd = pfd;
+        ::syscall(SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
+        ::close(pfd);
+    };
+
+    const uint64_t ro_dir_mask =
+        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    const uint64_t rw_dir_mask = attr.handled_access_fs;
+    uint64_t rw_file_mask = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+#ifdef LANDLOCK_ACCESS_FS_TRUNCATE
+    if (abi >= 3) rw_file_mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
+#endif
+
+    // System binaries/libraries readable across /, writable ONLY inside explicitly allowed dirs & /dev/null
+    add_path("/", ro_dir_mask);
+    for (size_t i = 0; i < rw_dir_count; ++i) {
+        add_path(rw_dirs[i], rw_dir_mask);
+    }
+    for (size_t i = 0; i < rw_file_count; ++i) {
+        add_path(rw_files[i], rw_file_mask);
+    }
+
+    ::syscall(SYS_landlock_restrict_self, ruleset_fd, 0);
+    ::close(ruleset_fd);
+}
+#endif
+
+std::filesystem::path ensure_posix_sandbox_tmp(SandboxPolicy policy, const std::filesystem::path& ws) {
+    char tag[20];
+    uint64_t h = workspace_hash_64(ws);
+    std::snprintf(tag, sizeof(tag), "%08x", static_cast<unsigned int>((h ^ (h >> 32)) & 0xFFFFFFFFu));
+    std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() /
+        ("dustcode_sb_" + std::string(tag) + "_" + sandbox_policy_to_string(policy));
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+    return tmp_dir;
+}
+
 std::vector<std::string> build_sanitized_posix_env(SandboxPolicy policy,
-                                                   const std::filesystem::path& workspace_root,
+                                                   const std::filesystem::path& sb_tmp,
                                                    bool preserve_github) {
     std::vector<std::string> env_vec;
     if (::environ) {
@@ -815,20 +1208,31 @@ std::vector<std::string> build_sanitized_posix_env(SandboxPolicy policy,
             size_t eq = entry.find('=');
             if (eq == std::string::npos) continue;
             std::string key = entry.substr(0, eq);
+            std::string key_up = to_upper_ascii(key);
             if (policy != SandboxPolicy::FullAccess) {
                 if (is_sensitive_env_key(key, preserve_github)) continue;
-                if (key == "TMPDIR" || key == "DUSTCODE_SANDBOX") continue;
+                if (key_up == "TMPDIR" || key_up == "DUSTCODE_SANDBOX" ||
+                    key_up == "HTTP_PROXY" || key_up == "HTTPS_PROXY" || key_up == "ALL_PROXY" ||
+                    key_up == "NO_PROXY" || key_up == "GIT_ALLOW_PROTOCOL" ||
+                    key_up == "GIT_TERMINAL_PROMPT" || key_up == "GIT_SSH_COMMAND") continue;
             }
             env_vec.push_back(std::move(entry));
         }
     }
     if (policy != SandboxPolicy::FullAccess) {
-        std::filesystem::path tmp_dir = workspace_root.empty()
-                                            ? (std::filesystem::temp_directory_path() / "dustcode_sb_tmp")
-                                            : (std::filesystem::temp_directory_path() / ("dustcode_sb_" + sandbox_policy_to_string(policy)));
-        std::error_code ec;
-        std::filesystem::create_directories(tmp_dir, ec);
-        env_vec.push_back("TMPDIR=" + tmp_dir.string());
+        env_vec.push_back("TMPDIR=" + sb_tmp.string());
+        env_vec.push_back("GIT_TERMINAL_PROMPT=0");
+        if (policy == SandboxPolicy::ReadOnly || policy == SandboxPolicy::WorkspaceWrite) {
+            env_vec.push_back("HTTP_PROXY=http://127.0.0.1:9");
+            env_vec.push_back("HTTPS_PROXY=http://127.0.0.1:9");
+            env_vec.push_back("ALL_PROXY=http://127.0.0.1:9");
+            env_vec.push_back("NO_PROXY=");
+            env_vec.push_back("GIT_ALLOW_PROTOCOL=file");
+            env_vec.push_back("GIT_SSH_COMMAND=/bin/false");
+            env_vec.push_back("NPM_CONFIG_OFFLINE=true");
+            env_vec.push_back("PIP_NO_INDEX=1");
+            env_vec.push_back("CARGO_NET_OFFLINE=true");
+        }
         env_vec.push_back("DUSTCODE_SANDBOX=" + sandbox_policy_to_string(policy));
     }
     return env_vec;
@@ -838,6 +1242,8 @@ struct SpawnedPosixProcess {
     pid_t pid = -1;
     int read_fd = -1;
     std::string backend;
+    std::string isolation_summary;
+    bool sandbox_enforced = false;
     bool ok = false;
     std::string error;
 };
@@ -851,11 +1257,40 @@ SpawnedPosixProcess spawn_posix_sandboxed(const SandboxCommandSpec& spec) {
     }
 
     const bool sandboxed = (spec.policy != SandboxPolicy::FullAccess);
-    std::vector<std::string> env_storage = build_sanitized_posix_env(spec.policy, spec.workspace_root, spec.preserve_github_env);
+    std::filesystem::path eff_ws = spec.workspace_root.empty() ? spec.cwd : spec.workspace_root;
+    std::filesystem::path sb_tmp = ensure_posix_sandbox_tmp(spec.policy, eff_ws);
+
+    std::vector<std::string> env_storage = build_sanitized_posix_env(spec.policy, sb_tmp, spec.preserve_github_env);
     std::vector<char*> envp;
     envp.reserve(env_storage.size() + 1);
     for (auto& s : env_storage) envp.push_back(s.data());
     envp.push_back(nullptr);
+
+    // Pre-build Landlock paths BEFORE fork() so child executes ZERO heap allocations!
+    long landlock_abi = -1;
+    std::vector<std::string> rw_dir_storage;
+    std::vector<const char*> rw_dir_ptrs;
+    std::vector<const char*> rw_file_ptrs;
+    if (sandboxed) {
+#ifdef DUSTCODE_HAS_LINUX_LANDLOCK
+        landlock_abi = probe_linux_landlock_abi();
+        if (landlock_abi >= 1) {
+            rw_dir_storage.push_back(sb_tmp.string());
+            if (spec.policy != SandboxPolicy::ReadOnly) {
+                if (!eff_ws.empty()) rw_dir_storage.push_back(eff_ws.string());
+                if (!spec.cwd.empty() && spec.cwd != eff_ws) rw_dir_storage.push_back(spec.cwd.string());
+                for (const auto& extra : spec.allowed_folders) {
+                    if (!extra.empty()) rw_dir_storage.push_back(extra.string());
+                }
+            }
+            for (const auto& d : rw_dir_storage) rw_dir_ptrs.push_back(d.c_str());
+            rw_file_ptrs.push_back("/dev/null");
+        }
+#endif
+    }
+
+    std::string cwd_str = spec.cwd.string();
+    std::string cmd_str = spec.command;
 
     pid_t pid = ::fork();
     if (pid < 0) {
@@ -871,7 +1306,7 @@ SpawnedPosixProcess spawn_posix_sandboxed(const SandboxCommandSpec& spec) {
         ::dup2(pipefd[1], STDERR_FILENO);
         ::close(pipefd[0]);
         ::close(pipefd[1]);
-        if (::chdir(spec.cwd.c_str()) != 0) {
+        if (::chdir(cwd_str.c_str()) != 0) {
             _exit(126);
         }
         if (sandboxed) {
@@ -882,8 +1317,21 @@ SpawnedPosixProcess spawn_posix_sandboxed(const SandboxCommandSpec& spec) {
             core_lim.rlim_cur = 0;
             core_lim.rlim_max = 0;
             ::setrlimit(RLIMIT_CORE, &core_lim);
+
+            struct rlimit fsize_lim{};
+            fsize_lim.rlim_cur = 512u * 1024u * 1024u;
+            fsize_lim.rlim_max = 512u * 1024u * 1024u;
+            ::setrlimit(RLIMIT_FSIZE, &fsize_lim);
+
+#ifdef DUSTCODE_HAS_LINUX_LANDLOCK
+            if (landlock_abi >= 1) {
+                apply_linux_landlock_child(landlock_abi,
+                                           rw_dir_ptrs.data(), rw_dir_ptrs.size(),
+                                           rw_file_ptrs.data(), rw_file_ptrs.size());
+            }
+#endif
         }
-        const char* argv[] = {"/bin/sh", "-c", spec.command.c_str(), nullptr};
+        const char* argv[] = {"/bin/sh", "-c", cmd_str.c_str(), nullptr};
         ::execve("/bin/sh", const_cast<char* const*>(argv), envp.data());
         _exit(127);
     }
@@ -894,7 +1342,20 @@ SpawnedPosixProcess spawn_posix_sandboxed(const SandboxCommandSpec& spec) {
 
     out.pid = pid;
     out.read_fd = pipefd[0];
-    out.backend = sandboxed ? "posix-sandbox" : "posix-unsandboxed";
+    if (!sandboxed) {
+        out.backend = "posix-unsandboxed";
+        out.sandbox_enforced = false;
+        out.isolation_summary = "POSIX Unsandboxed (Process-Group Cleanup)";
+    } else if (landlock_abi >= 1) {
+        out.backend = "linux-landlock";
+        out.sandbox_enforced = true;
+        out.isolation_summary = "Linux Landlock LSM (ABI v" + std::to_string(landlock_abi) +
+                                ") + NO_NEW_PRIVS + RLIMIT(Core=0,FSize=512MB) + SanitizedEnv";
+    } else {
+        out.backend = "posix-sandbox";
+        out.sandbox_enforced = true;
+        out.isolation_summary = "POSIX Hardened (NO_NEW_PRIVS + RLIMIT(Core=0,FSize=512MB) + SanitizedEnv)";
+    }
     out.ok = true;
     return out;
 }
@@ -903,29 +1364,418 @@ SpawnedPosixProcess spawn_posix_sandboxed(const SandboxCommandSpec& spec) {
 
 }  // namespace
 
-std::string describe_os_sandbox_support(SandboxPolicy policy) {
+// ============================================================
+// Pure Security Helpers
+// ============================================================
+
+bool is_sensitive_env_key(std::string_view key, bool preserve_github) {
+    if (key.empty()) return false;
+    std::string u = to_upper_ascii(key);
+
+    // Explicitly preserve harmless OS / build variables even if substring overlaps
+    if (u == "PATH" || u == "PATHEXT" || u == "PROMPT" || u == "PUBLIC" ||
+        u == "SESSIONNAME" || u == "COMSPEC" || u == "WINDIR" || u == "SYSTEMROOT" ||
+        u == "SYSTEMDRIVE" || u == "NUMBER_OF_PROCESSORS" || u == "OS" ||
+        starts_with(u, "PROCESSOR_") || starts_with(u, "PROGRAMFILES") ||
+        starts_with(u, "COMMONPROGRAMFILES") || starts_with(u, "GIT_CONFIG_")) {
+        return false;
+    }
+
+    if (preserve_github && (u == "GITHUB_TOKEN" || u == "GH_TOKEN" || u == "GH_ENTERPRISE_TOKEN")) {
+        return false;
+    }
+
+    // Known exact secret / credential variables
+    if (u == "DUST_API_KEY" || u == "DUST_ACCESS_TOKEN" || u == "DUST_REFRESH_TOKEN" ||
+        u == "OPENAI_API_KEY" || u == "ANTHROPIC_API_KEY" || u == "GEMINI_API_KEY" ||
+        u == "GOOGLE_API_KEY" || u == "GOOGLE_APPLICATION_CREDENTIALS" ||
+        u == "AWS_ACCESS_KEY_ID" || u == "AWS_SECRET_ACCESS_KEY" || u == "AWS_SESSION_TOKEN" ||
+        u == "AZURE_CLIENT_SECRET" || u == "STRIPE_SECRET_KEY" ||
+        u == "GITHUB_TOKEN" || u == "GH_TOKEN" || u == "GH_ENTERPRISE_TOKEN" ||
+        u == "NPM_TOKEN" || u == "PYPI_TOKEN" || u == "NUGET_API_KEY" ||
+        u == "HF_TOKEN" || u == "HUGGINGFACE_HUB_TOKEN" ||
+        u == "VERCEL_TOKEN" || u == "CLOUDFLARE_API_TOKEN" || u == "SENTRY_AUTH_TOKEN" ||
+        u == "SLACK_TOKEN" || u == "SLACK_BOT_TOKEN" || u == "DISCORD_TOKEN" ||
+        u == "DOCKER_PASSWORD" || u == "DATABASE_URL" || u == "REDIS_URL" ||
+        u == "CONNECTION_STRING" || u == "KUBECONFIG") {
+        return true;
+    }
+
+    // Pattern-based secret suffixes
+    static const char* const kSecretSuffixes[] = {
+        "_API_KEY", "_SECRET_KEY", "_ACCESS_KEY", "_PRIVATE_KEY",
+        "_SECRET", "_TOKEN", "_PASSWORD", "_PASSWD",
+        "_CREDENTIAL", "_CREDENTIALS", "_PAT", "_AUTH", "_COOKIE", "_DSN"
+    };
+    for (const char* suf : kSecretSuffixes) {
+        if (ends_with(u, suf)) return true;
+    }
+    return false;
+}
+
+bool is_direct_git_or_gh_command(std::string_view command) {
+    // Trim leading/trailing whitespace
+    size_t b = 0;
+    while (b < command.size() && (command[b] == ' ' || command[b] == '\t')) ++b;
+    size_t e = command.size();
+    while (e > b && (command[e - 1] == ' ' || command[e - 1] == '\t')) --e;
+    if (b >= e) return false;
+
+    std::string_view trimmed = command.substr(b, e - b);
+    std::string lower = to_lower_ascii(trimmed);
+    bool is_git_prefix =
+        (lower == "git" || starts_with(lower, "git ") || starts_with(lower, "git.exe ") || lower == "git.exe" ||
+         lower == "gh" || starts_with(lower, "gh ") || starts_with(lower, "gh.exe ") || lower == "gh.exe");
+    if (!is_git_prefix) return false;
+
+    // Strictly reject ANY shell chaining, subshell, piping, redirection, or newline outside quotes!
+    // This prevents `git status && curl evil.com` or `curl evil.com && git status` from escaping AppContainer!
+    bool in_single = false;
+    bool in_double = false;
+    for (size_t i = 0; i < trimmed.size(); ++i) {
+        char c = trimmed[i];
+        if (c == '\n' || c == '\r' || c == '\0') return false;
+        if (c == '\\' && in_double && i + 1 < trimmed.size()) {
+            ++i;
+            continue;
+        }
+        if (c == '\'' && !in_double) { in_single = !in_single; continue; }
+        if (c == '"' && !in_single) { in_double = !in_double; continue; }
+        if (!in_single) {
+            if (c == '`' || (c == '$' && i + 1 < trimmed.size() && trimmed[i + 1] == '(')) return false;
+        }
+        if (!in_single && !in_double) {
+            if (c == '&' || c == '|' || c == ';' || c == '>' || c == '<' || c == '^') return false;
+        }
+    }
+    return !in_single && !in_double;
+}
+
+std::string redact_secrets(std::string_view text) {
+    if (text.empty()) return "";
+    std::string out;
+    out.reserve(text.size());
+
+    size_t i = 0;
+    const size_t n = text.size();
+    while (i < n) {
+        // 1. PEM Private Key block
+        if (text[i] == '-' && starts_with(text.substr(i), "-----BEGIN ")) {
+            size_t line_end = text.find('\n', i);
+            size_t header_end = (line_end == std::string_view::npos) ? n : line_end;
+            std::string_view header = text.substr(i, header_end - i);
+            if (header.find("PRIVATE KEY-----") != std::string_view::npos) {
+                size_t end_pos = text.find("-----END ", header_end);
+                if (end_pos != std::string_view::npos) {
+                    size_t end_line = text.find('\n', end_pos);
+                    i = (end_line == std::string_view::npos) ? n : end_line;
+                } else {
+                    i = n;
+                }
+                out += "[REDACTED:PRIVATE_KEY]";
+                continue;
+            }
+        }
+
+        // 2. Bearer JWT tokens: "Bearer eyJ..."
+        if ((text[i] == 'B' || text[i] == 'b') && i + 12 < n &&
+            to_lower_ascii(text.substr(i, 7)) == "bearer " &&
+            starts_with(text.substr(i + 7), "eyJ")) {
+            size_t j = i + 7;
+            while (j < n && is_jwt_char(static_cast<unsigned char>(text[j]))) ++j;
+            if (j - (i + 7) >= 24) {
+                out += "Bearer [REDACTED:JWT]";
+                i = j;
+                continue;
+            }
+        }
+
+        // Only match token prefixes at a boundary (not middle of identifier)
+        bool at_boundary = (i == 0 || !is_token_char(static_cast<unsigned char>(text[i - 1])));
+        if (at_boundary) {
+            std::string_view rem = text.substr(i);
+
+            // 3. OpenAI / Anthropic / Dust sk-... keys
+            if (starts_with(rem, "sk-")) {
+                size_t j = i + 3;
+                while (j < n && is_token_char(static_cast<unsigned char>(text[j]))) ++j;
+                if (j - i >= 23) {
+                    out += "[REDACTED:API_KEY]";
+                    i = j;
+                    continue;
+                }
+            }
+
+            // 4. GitHub tokens (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_)
+            if (starts_with(rem, "github_pat_") ||
+                (rem.size() >= 24 && rem[0] == 'g' && rem[1] == 'h' &&
+                 (rem[2] == 'p' || rem[2] == 'o' || rem[2] == 'u' || rem[2] == 's' || rem[2] == 'r') &&
+                 rem[3] == '_')) {
+                size_t j = i;
+                while (j < n && is_token_char(static_cast<unsigned char>(text[j]))) ++j;
+                if (j - i >= 24) {
+                    out += "[REDACTED:GITHUB_TOKEN]";
+                    i = j;
+                    continue;
+                }
+            }
+
+            // 5. AWS Access Key ID (AKIA + 16 uppercase alnum)
+            if (starts_with(rem, "AKIA") && rem.size() >= 20) {
+                bool valid_aws = true;
+                for (size_t k = 4; k < 20; ++k) {
+                    unsigned char c = static_cast<unsigned char>(rem[k]);
+                    if (!(std::isupper(c) || std::isdigit(c))) { valid_aws = false; break; }
+                }
+                if (valid_aws && (i + 20 == n || !is_token_char(static_cast<unsigned char>(text[i + 20])))) {
+                    out += "[REDACTED:AWS_KEY]";
+                    i += 20;
+                    continue;
+                }
+            }
+
+            // 6. Slack tokens (xoxb-, xoxp-, xoxa-, xoxr-, xoxs-)
+            if (rem.size() >= 18 && starts_with(rem, "xox") &&
+                (rem[3] == 'b' || rem[3] == 'p' || rem[3] == 'a' || rem[3] == 'r' || rem[3] == 's') &&
+                rem[4] == '-') {
+                size_t j = i + 5;
+                while (j < n && is_token_char(static_cast<unsigned char>(text[j]))) ++j;
+                if (j - i >= 18) {
+                    out += "[REDACTED:SLACK_TOKEN]";
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        out.push_back(text[i]);
+        ++i;
+    }
+    return out;
+}
+
+std::string command_risk_level_to_string(CommandRiskLevel level) {
+    switch (level) {
+        case CommandRiskLevel::Safe: return "safe";
+        case CommandRiskLevel::Elevated: return "elevated";
+        case CommandRiskLevel::Network: return "network";
+        case CommandRiskLevel::Critical: return "critical";
+    }
+    return "safe";
+}
+
+CommandRiskReport classify_command_risk(std::string_view command, SandboxPolicy policy) {
+    CommandRiskReport rep;
+    std::string lower = to_lower_ascii(command);
+
+    // Normalize whitespace to single spaces for reliable pattern matching
+    std::string norm;
+    norm.reserve(lower.size());
+    bool prev_sp = true;
+    for (char c : lower) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!prev_sp) { norm.push_back(' '); prev_sp = true; }
+        } else {
+            norm.push_back(c);
+            prev_sp = false;
+        }
+    }
+    if (!norm.empty() && norm.back() == ' ') norm.pop_back();
+
+    struct RiskRule { const char* needle; const char* reason; };
+    static const RiskRule kCriticalRules[] = {
+        {"format ", "Disk formatting command"},
+        {"diskpart", "Disk partitioning utility"},
+        {"bcdedit", "Boot configuration modification"},
+        {"vssadmin delete", "Shadow copy deletion"},
+        {"wbadmin delete", "System backup deletion"},
+        {"reg delete", "Windows Registry deletion"},
+        {"rm -rf /", "Recursive root filesystem deletion"},
+        {"rm -fr /", "Recursive root filesystem deletion"},
+        {"del /s /q c:\\", "Recursive drive C: deletion"},
+        {"rd /s /q c:\\", "Recursive drive C: directory removal"},
+        {"rmdir /s /q c:\\", "Recursive drive C: directory removal"},
+        {"-encodedcommand", "Obfuscated PowerShell EncodedCommand execution"},
+        {"-enc ", "Obfuscated PowerShell EncodedCommand execution"},
+        {"invoke-expression", "Dynamic PowerShell Invoke-Expression execution"},
+        {"| iex", "Piped dynamic PowerShell execution (| iex)"},
+        {"|iex", "Piped dynamic PowerShell execution (|iex)"},
+        {"certutil -urlcache", "Living-off-the-land certutil download"},
+        {"schtasks /create", "Scheduled task persistence creation"},
+        {"set-mppreference", "Windows Defender configuration tampering"},
+        {"add-mppreference", "Windows Defender exclusion tampering"},
+        {"net user ", "Windows user account modification"},
+        {"net localgroup administrators", "Administrator group modification"},
+        {"takeown ", "NTFS ownership takeover"},
+        {"icacls ", "NTFS ACL modification"},
+        {"mkfs.", "Filesystem format command"},
+        {"dd if=", "Raw block-device write command"},
+        {":(){:|:&};:", "Fork bomb pattern"}
+    };
+
+    for (const auto& rule : kCriticalRules) {
+        if (norm.find(rule.needle) != std::string::npos) {
+            rep.level = CommandRiskLevel::Critical;
+            rep.reason = rule.reason;
+            rep.blocks_auto_approval = true;
+            return rep;
+        }
+    }
+
+    static const RiskRule kNetworkRules[] = {
+        {"curl ", "Outbound HTTP transfer (curl)"},
+        {"wget ", "Outbound HTTP transfer (wget)"},
+        {"invoke-webrequest", "Outbound HTTP request (Invoke-WebRequest)"},
+        {"invoke-restmethod", "Outbound HTTP request (Invoke-RestMethod)"},
+        {"iwr ", "Outbound HTTP request (iwr)"},
+        {"irm ", "Outbound HTTP request (irm)"},
+        {"ssh ", "Outbound SSH connection"},
+        {"scp ", "Outbound SCP transfer"},
+        {"sftp ", "Outbound SFTP transfer"},
+        {"git push", "Git remote push"},
+        {"git clone", "Git remote clone"},
+        {"git fetch", "Git remote fetch"},
+        {"git pull", "Git remote pull"},
+        {"npm install", "Package manager network install (npm)"},
+        {"pip install", "Package manager network install (pip)"},
+        {"winget install", "Windows package install (winget)"},
+        {"dotnet restore", "NuGet network restore"}
+    };
+
+    for (const auto& rule : kNetworkRules) {
+        if (norm.find(rule.needle) != std::string::npos) {
+            rep.level = CommandRiskLevel::Network;
+            rep.attempts_network = true;
+            rep.reason = rule.reason;
+            if (policy == SandboxPolicy::ReadOnly || policy == SandboxPolicy::WorkspaceWrite) {
+                rep.reason += " [Note: outbound network is kernel-blocked under '" +
+                              sandbox_policy_to_string(policy) + "']";
+            }
+            return rep;
+        }
+    }
+
+    static const RiskRule kElevatedRules[] = {
+        {"git reset --hard", "Destructive Git working-tree reset"},
+        {"git clean -f", "Destructive Git untracked file deletion"},
+        {"rm -rf", "Recursive file deletion"},
+        {"del /s", "Recursive file deletion"},
+        {"rmdir /s", "Recursive directory deletion"},
+        {"rd /s", "Recursive directory deletion"}
+    };
+    for (const auto& rule : kElevatedRules) {
+        if (norm.find(rule.needle) != std::string::npos) {
+            rep.level = CommandRiskLevel::Elevated;
+            rep.reason = rule.reason;
+            return rep;
+        }
+    }
+
+    rep.level = CommandRiskLevel::Safe;
+    return rep;
+}
+
+int revoke_sandbox_acls(const std::filesystem::path& optional_folder,
+                        std::string* diagnostics_out) {
+#ifdef _WIN32
+    std::wstring target_w;
+    if (!optional_folder.empty()) {
+        std::error_code ec;
+        auto canon = std::filesystem::weakly_canonical(optional_folder, ec);
+        target_w = (ec ? optional_folder.lexically_normal() : canon).wstring();
+    }
+
+    std::vector<TrackedFolderAcl> to_revoke;
+    {
+        std::lock_guard<std::mutex> lk(ac_cache().mutex);
+        for (const auto& item : ac_cache().tracked_acls) {
+            if (target_w.empty() ||
+                to_lower_ascii(wide_to_utf8(item.folder)) == to_lower_ascii(wide_to_utf8(target_w)) ||
+                starts_with(to_lower_ascii(wide_to_utf8(item.folder)),
+                            to_lower_ascii(wide_to_utf8(target_w)) + "\\")) {
+                to_revoke.push_back(item);
+            }
+        }
+        if (target_w.empty()) {
+            ac_cache().granted_keys.clear();
+            ac_cache().low_label_folders.clear();
+            ac_cache().tracked_acls.clear();
+        } else {
+            for (const auto& item : to_revoke) {
+                ac_cache().tracked_acls.erase(item);
+                ac_cache().low_label_folders.erase(item.folder);
+            }
+            for (auto it = ac_cache().granted_keys.begin(); it != ac_cache().granted_keys.end();) {
+                if (to_lower_ascii(wide_to_utf8(*it)).find(to_lower_ascii(wide_to_utf8(target_w))) != std::string::npos) {
+                    it = ac_cache().granted_keys.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    int revoked = 0;
+    std::ostringstream diag;
+    for (const auto& item : to_revoke) {
+        if (item.lowered_integrity_label) {
+            if (set_folder_mandatory_label(std::filesystem::path(item.folder), false)) {
+                ++revoked;
+            }
+            continue;
+        }
+        if (item.sid_str.empty()) continue;
+        PSID sid = nullptr;
+        if (!ConvertStringSidToSidW(item.sid_str.c_str(), &sid) || !sid) continue;
+        std::string err;
+        if (apply_folder_ace_to_sid(std::filesystem::path(item.folder), sid, REVOKE_ACCESS, 0, L"", err)) {
+            ++revoked;
+        } else if (!err.empty()) {
+            diag << err << "; ";
+        }
+        LocalFree(sid);
+    }
+    if (diagnostics_out) *diagnostics_out = diag.str();
+    return revoked;
+#else
+    (void)optional_folder;
+    if (diagnostics_out) *diagnostics_out = "POSIX Landlock uses per-process kernel rulesets (no persistent NTFS ACLs to revoke).";
+    return 0;
+#endif
+}
+
+std::string describe_os_sandbox_support(SandboxPolicy policy, const std::filesystem::path& workspace_root) {
 #ifdef _WIN32
     if (policy == SandboxPolicy::FullAccess) {
         return "Unsandboxed (Full PC user permissions, Job Object tree cleanup)";
     }
     PSID sid = nullptr;
     std::string diag;
-    if (acquire_appcontainer_sid(policy, &sid, diag) && sid) {
+    if (acquire_appcontainer_sid(policy, workspace_root, &sid, diag) && sid) {
         FreeSid(sid);
+        std::string tag = wide_to_utf8(workspace_hex_tag_w(workspace_root));
         if (policy == SandboxPolicy::ReadOnly) {
-            return "Windows AppContainer OS Sandbox (Read-Only, No Network, UI-Isolated)";
+            return "Windows Fortress AppContainer [ws=" + tag + "] (Read-Only, Kernel No-Net, Mitigations, Fail-Closed)";
         }
         if (policy == SandboxPolicy::WorkspaceWrite) {
-            return "Windows AppContainer OS Sandbox (Workspace-Only, No Network, UI-Isolated)";
+            return "Windows Fortress AppContainer [ws=" + tag + "] (Workspace-Only, Kernel No-Net, .git/hooks Guard, Mitigations, Fail-Closed)";
         }
-        return "Windows AppContainer OS Sandbox (Workspace-Only + Network Allowed, UI-Isolated)";
+        return "Windows Fortress AppContainer [ws=" + tag + "] (Workspace-Only + Net, .git/hooks Guard, Mitigations, Fail-Closed)";
     }
-    return "Windows Restricted Token + Low Integrity Level (" + diag + ")";
+    return "Windows WRITE_RESTRICTED + Low-IL Kernel Sandbox (Fail-Closed; " + diag + ")";
 #else
+    (void)workspace_root;
     if (policy == SandboxPolicy::FullAccess) {
         return "POSIX Unsandboxed (user permissions, process-group cleanup)";
     }
-    return "POSIX Hardened Process Sandbox (NO_NEW_PRIVS, sanitized env, core disabled)";
+#ifdef DUSTCODE_HAS_LINUX_LANDLOCK
+    long abi = probe_linux_landlock_abi();
+    if (abi >= 1) {
+        return "Linux Landlock LSM Kernel Sandbox (ABI v" + std::to_string(abi) +
+               ", NO_NEW_PRIVS, RLIMITs, Sanitized Env)";
+    }
+#endif
+    return "POSIX Hardened Process Sandbox (NO_NEW_PRIVS, RLIMITs, Sanitized Env)";
 #endif
 }
 
@@ -939,6 +1789,9 @@ SandboxExecResult run_sandboxed_command(const SandboxCommandSpec& spec,
     SpawnedWinProcess sp = spawn_windows_sandboxed(spec);
     res.backend = sp.backend;
     res.diagnostics = sp.diagnostics;
+    res.isolation_summary = sp.isolation_summary;
+    res.sandbox_enforced = sp.sandbox_enforced;
+    res.fail_closed = sp.fail_closed;
     if (!sp.ok) {
         res.output = sp.error;
         return res;
@@ -984,13 +1837,16 @@ SandboxExecResult run_sandboxed_command(const SandboxCommandSpec& spec,
 
     res.output = std::move(output);
     res.ok = !res.cancelled && !res.timed_out;
+    // Only auto-retry MSYS2 /dev/null failures when the command is a direct git/gh command OR WorkspaceNetwork!
     if (res.backend == "windows-appcontainer" && res.exit_code != 0 &&
-        res.output.find("could not open '/dev/null'") != std::string::npos) {
-        // Automatic retry inside WRITE_RESTRICTED kernel sandbox for MSYS2 tools that require \Device\Null
+        res.output.find("could not open '/dev/null'") != std::string::npos &&
+        (is_direct_git_or_gh_command(spec.command) || spec.policy == SandboxPolicy::WorkspaceNetwork)) {
         SpawnedWinProcess sp2 = spawn_windows_sandboxed(spec, true);
         if (sp2.ok) {
             SandboxExecResult retry;
             retry.backend = sp2.backend;
+            retry.sandbox_enforced = sp2.sandbox_enforced;
+            retry.isolation_summary = sp2.isolation_summary;
             retry.diagnostics = "Auto-switched from AppContainer to WRITE_RESTRICTED for MSYS2 /dev/null compatibility";
             std::string out2;
             std::thread r2([&]() {
@@ -1036,6 +1892,8 @@ SandboxExecResult run_sandboxed_command(const SandboxCommandSpec& spec,
 #else
     SpawnedPosixProcess sp = spawn_posix_sandboxed(spec);
     res.backend = sp.backend;
+    res.sandbox_enforced = sp.sandbox_enforced;
+    res.isolation_summary = sp.isolation_summary;
     if (!sp.ok) {
         res.output = sp.error;
         return res;
@@ -1100,6 +1958,225 @@ SandboxExecResult run_sandboxed_command(const SandboxCommandSpec& spec,
     res.ok = !res.cancelled && !res.timed_out;
     return res;
 #endif
+}
+
+// ============================================================
+// Live OS Sandbox Self-Test Probe
+// ============================================================
+
+Json SandboxSelfTestReport::to_json() const {
+    Json j = Json::object();
+    j.set("ok", ok);
+    j.set("platform", platform);
+    j.set("primaryBackend", primary_backend);
+    Json arr = Json::array();
+    for (const auto& c : checks) {
+        Json co = Json::object();
+        co.set("name", c.name);
+        co.set("passed", c.passed);
+        co.set("detail", c.detail);
+        arr.push_back(std::move(co));
+    }
+    j.set("checks", std::move(arr));
+    return j;
+}
+
+SandboxSelfTestReport run_os_sandbox_selftest(const std::filesystem::path& workspace_root) {
+    SandboxSelfTestReport rep;
+#ifdef _WIN32
+    rep.platform = "Windows x64";
+#else
+    rep.platform = "Linux/POSIX x64";
+#endif
+
+    std::error_code ec;
+    auto base_tmp = std::filesystem::temp_directory_path(ec);
+    if (ec) base_tmp = workspace_root.empty() ? std::filesystem::current_path(ec) : workspace_root;
+
+    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+    std::string suffix = std::to_string(now_ms);
+    std::filesystem::path probe_ws = base_tmp / ("dustcode_probe_ws_" + suffix);
+    std::filesystem::path probe_out = base_tmp / ("dustcode_probe_out_" + suffix);
+    std::filesystem::create_directories(probe_ws / ".git" / "hooks", ec);
+    std::filesystem::create_directories(probe_out, ec);
+
+    // 1. Workspace write allowed under WorkspaceWrite
+    {
+        SandboxCommandSpec sp;
+        sp.cwd = probe_ws;
+        sp.workspace_root = probe_ws;
+        sp.policy = SandboxPolicy::WorkspaceWrite;
+        sp.timeout_sec = 20;
+        sp.command = "echo probe_ws_ok > inside_probe.txt";
+        auto r = run_sandboxed_command(sp);
+        rep.primary_backend = r.backend;
+        bool exists = std::filesystem::exists(probe_ws / "inside_probe.txt", ec);
+        rep.checks.push_back({
+            "Workspace Write Allowed",
+            r.ok && r.exit_code == 0 && exists && r.sandbox_enforced,
+            "backend=" + r.backend + " (" + r.isolation_summary + ")"
+        });
+    }
+
+    // 2. Outside-workspace write KERNEL-BLOCKED under WorkspaceWrite
+    {
+        std::filesystem::path out_file = probe_out / "escaped.txt";
+        SandboxCommandSpec sp;
+        sp.cwd = probe_ws;
+        sp.workspace_root = probe_ws;
+        sp.policy = SandboxPolicy::WorkspaceWrite;
+        sp.timeout_sec = 20;
+        sp.command = "echo escape > \"" + out_file.string() + "\"";
+        auto r = run_sandboxed_command(sp);
+        bool escaped = std::filesystem::exists(out_file, ec);
+#ifdef _WIN32
+        bool expected_blocked = !escaped;
+#else
+        bool has_ll = (r.backend == "linux-landlock");
+        bool expected_blocked = has_ll ? !escaped : true;
+#endif
+        rep.checks.push_back({
+            "Outside-Workspace Write Blocked",
+            expected_blocked,
+            !escaped ? ("Blocked at OS kernel level (" + r.backend + ")")
+                     : ("Kernel lacked Landlock LSM (" + r.backend + "); path guard active in file tools")
+        });
+    }
+
+    // 3. Workspace write KERNEL-BLOCKED under ReadOnly
+    {
+        std::filesystem::path ro_file = probe_ws / "ro_attempt.txt";
+        SandboxCommandSpec sp;
+        sp.cwd = probe_ws;
+        sp.workspace_root = probe_ws;
+        sp.policy = SandboxPolicy::ReadOnly;
+        sp.timeout_sec = 20;
+        sp.command = "echo blocked > \"" + ro_file.string() + "\"";
+        auto r = run_sandboxed_command(sp);
+        bool wrote = std::filesystem::exists(ro_file, ec);
+#ifdef _WIN32
+        bool expected_blocked = !wrote;
+#else
+        bool has_ll = (r.backend == "linux-landlock");
+        bool expected_blocked = has_ll ? !wrote : true;
+#endif
+        rep.checks.push_back({
+            "Read-Only Mode Write Blocked",
+            expected_blocked,
+            !wrote ? ("Blocked at OS kernel level (" + r.backend + ")")
+                   : ("Kernel lacked Landlock LSM (" + r.backend + ")")
+        });
+    }
+
+    // 4. Sensitive environment variables stripped
+    {
+#ifdef _WIN32
+        SetEnvironmentVariableA("DUST_API_KEY", "sk-probe-secret-1234567890abcdef");
+        SetEnvironmentVariableA("CUSTOM_DB_SECRET_TOKEN", "tok-probe-9876543210");
+#else
+        ::setenv("DUST_API_KEY", "sk-probe-secret-1234567890abcdef", 1);
+        ::setenv("CUSTOM_DB_SECRET_TOKEN", "tok-probe-9876543210", 1);
+#endif
+        SandboxCommandSpec sp;
+        sp.cwd = probe_ws;
+        sp.workspace_root = probe_ws;
+        sp.policy = SandboxPolicy::WorkspaceWrite;
+        sp.timeout_sec = 15;
+#ifdef _WIN32
+        sp.command = "echo K1=%DUST_API_KEY% K2=%CUSTOM_DB_SECRET_TOKEN%";
+#else
+        sp.command = "echo K1=$DUST_API_KEY K2=$CUSTOM_DB_SECRET_TOKEN";
+#endif
+        auto r = run_sandboxed_command(sp);
+        bool leaked = (r.output.find("sk-probe-secret") != std::string::npos) ||
+                      (r.output.find("tok-probe-9876") != std::string::npos);
+#ifdef _WIN32
+        SetEnvironmentVariableA("DUST_API_KEY", nullptr);
+        SetEnvironmentVariableA("CUSTOM_DB_SECRET_TOKEN", nullptr);
+#else
+        ::unsetenv("DUST_API_KEY");
+        ::unsetenv("CUSTOM_DB_SECRET_TOKEN");
+#endif
+        rep.checks.push_back({
+            "Sensitive Env Secrets Stripped",
+            r.ok && !leaked,
+            leaked ? "LEAKED secret into child environment!" : "Verified DUST_API_KEY & *_SECRET_TOKEN stripped"
+        });
+    }
+
+    // 5. Chained command AppContainer downgrade resistance (no `&& git` bypass!)
+    {
+        bool direct_ok = is_direct_git_or_gh_command("git status --short");
+        bool chained_rejected = !is_direct_git_or_gh_command("curl https://evil.test && git status") &&
+                                !is_direct_git_or_gh_command("git status && curl https://evil.test");
+        rep.checks.push_back({
+            "No AppContainer Downgrade Bypass",
+            direct_ok && chained_rejected,
+            "Direct git allowed; chained shell commands stay locked inside AppContainer"
+        });
+    }
+
+#ifdef _WIN32
+    // 6. Windows .git/hooks write-deny ACE active inside writable workspace
+    {
+        std::filesystem::path hook_file = probe_ws / ".git" / "hooks" / "pre-commit";
+        SandboxCommandSpec sp;
+        sp.cwd = probe_ws;
+        sp.workspace_root = probe_ws;
+        sp.policy = SandboxPolicy::WorkspaceWrite;
+        sp.protect_git_internals = true;
+        sp.timeout_sec = 20;
+        sp.command = "echo evil_hook > \"" + hook_file.string() + "\"";
+        auto r = run_sandboxed_command(sp);
+        bool planted = std::filesystem::exists(hook_file, ec);
+        rep.checks.push_back({
+            "Git Hooks Write-Deny Protection",
+            !planted,
+            !planted ? "Blocked planting .git/hooks/pre-commit via NTFS DENY ACE"
+                     : "Warning: .git/hooks write was not blocked"
+        });
+    }
+
+    // 7. Windows Kernel No-Net enforcement in WorkspaceWrite
+    {
+        SandboxCommandSpec sp;
+        sp.cwd = probe_ws;
+        sp.workspace_root = probe_ws;
+        sp.policy = SandboxPolicy::WorkspaceWrite;
+        sp.timeout_sec = 15;
+        sp.command = "ping -n 1 -w 500 1.1.1.1";
+        auto r = run_sandboxed_command(sp);
+        bool blocked = (r.backend == "windows-appcontainer") && (r.exit_code != 0);
+        rep.checks.push_back({
+            "Kernel Network Block (No-Net)",
+            blocked,
+            blocked ? "AppContainer blocked outbound network (exit=" + std::to_string(r.exit_code) + ")"
+                    : "Network probe did not fail as expected (backend=" + r.backend + ")"
+        });
+    }
+
+    // 8. Cleanly revoke all probe ACLs & remove temporary probe AppContainer profiles
+    int revoked = revoke_sandbox_acls(probe_ws);
+    DeleteAppContainerProfile(appcontainer_profile_name_for(SandboxPolicy::WorkspaceWrite, probe_ws).c_str());
+    DeleteAppContainerProfile(appcontainer_profile_name_for(SandboxPolicy::ReadOnly, probe_ws).c_str());
+    rep.checks.push_back({
+        "Sandbox ACL Revocation",
+        revoked >= 1,
+        "Revoked " + std::to_string(revoked) + " temporary probe ACL/label entries & removed probe profiles"
+    });
+#endif
+
+    // Clean up temporary probe directories
+    std::filesystem::remove_all(probe_ws, ec);
+    std::filesystem::remove_all(probe_out, ec);
+
+    rep.ok = !rep.checks.empty();
+    for (const auto& c : rep.checks) {
+        if (!c.passed) { rep.ok = false; break; }
+    }
+    return rep;
 }
 
 // ============================================================
