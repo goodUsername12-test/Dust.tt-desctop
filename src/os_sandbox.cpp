@@ -39,6 +39,16 @@ extern "C" { extern char** environ; }
 #include <linux/landlock.h>
 #define DUSTCODE_HAS_LINUX_LANDLOCK 1
 #endif
+#if __has_include(<linux/seccomp.h>) && __has_include(<linux/filter.h>) && __has_include(<linux/audit.h>)
+#include <cstddef>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/socket.h>
+#if defined(__x86_64__) || defined(__aarch64__)
+#define DUSTCODE_HAS_LINUX_SECCOMP 1
+#endif
+#endif
 #endif
 #endif
 #endif
@@ -304,6 +314,15 @@ DWORD64 build_process_mitigation_flags(bool strict_mode) {
 #endif
 #ifdef PROCESS_CREATION_MITIGATION_POLICY_FONT_DISABLE_NONSYSTEM_FONTS
         flags |= PROCESS_CREATION_MITIGATION_POLICY_FONT_DISABLE_NONSYSTEM_FONTS;
+#endif
+#ifdef PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON
+        flags |= PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON;
+#endif
+#ifdef PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON
+        flags |= PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON;
+#endif
+#ifdef PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_ON
+        flags |= PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_ON;
 #endif
     }
     return flags;
@@ -1421,6 +1440,96 @@ struct SpawnedPosixProcess {
     std::string error;
 };
 
+
+#ifdef DUSTCODE_HAS_LINUX_SECCOMP
+void apply_linux_seccomp_child(bool block_network) {
+#if defined(__x86_64__)
+    constexpr uint32_t kExpectedArch = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+    constexpr uint32_t kExpectedArch = AUDIT_ARCH_AARCH64;
+#endif
+    struct sock_filter prog[64];
+    size_t n = 0;
+    auto emit = [&](uint16_t code, uint8_t jt, uint8_t jf, uint32_t k) {
+        if (n < 64) prog[n++] = sock_filter{code, jt, jf, k};
+    };
+
+    // Verify syscall architecture matches host ABI
+    emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, static_cast<uint32_t>(offsetof(struct seccomp_data, arch)));
+    emit(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, kExpectedArch);
+    emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EPERM);
+
+    // Load syscall number
+    emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, static_cast<uint32_t>(offsetof(struct seccomp_data, nr)));
+
+    // Block kernel/sandbox-escape syscalls across all sandboxed policies
+    const uint32_t kBlockedSyscalls[] = {
+#ifdef SYS_ptrace
+        static_cast<uint32_t>(SYS_ptrace),
+#endif
+#ifdef SYS_mount
+        static_cast<uint32_t>(SYS_mount),
+#endif
+#ifdef SYS_umount2
+        static_cast<uint32_t>(SYS_umount2),
+#endif
+#ifdef SYS_kexec_load
+        static_cast<uint32_t>(SYS_kexec_load),
+#endif
+#ifdef SYS_init_module
+        static_cast<uint32_t>(SYS_init_module),
+#endif
+#ifdef SYS_finit_module
+        static_cast<uint32_t>(SYS_finit_module),
+#endif
+#ifdef SYS_bpf
+        static_cast<uint32_t>(SYS_bpf),
+#endif
+#ifdef SYS_unshare
+        static_cast<uint32_t>(SYS_unshare),
+#endif
+#ifdef SYS_setns
+        static_cast<uint32_t>(SYS_setns),
+#endif
+#ifdef SYS_chroot
+        static_cast<uint32_t>(SYS_chroot),
+#endif
+#ifdef SYS_pivot_root
+        static_cast<uint32_t>(SYS_pivot_root),
+#endif
+#ifdef SYS_reboot
+        static_cast<uint32_t>(SYS_reboot),
+#endif
+    };
+    for (uint32_t nr : kBlockedSyscalls) {
+        emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, nr);
+        emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EPERM);
+    }
+
+    // Under ReadOnly / WorkspaceWrite (No-Net): block AF_INET, AF_INET6, AF_PACKET sockets at kernel level
+    // while keeping AF_UNIX local IPC functional!
+    if (block_network) {
+#ifdef SYS_socket
+        emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 7, static_cast<uint32_t>(SYS_socket));
+        emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, static_cast<uint32_t>(offsetof(struct seccomp_data, args[0])));
+        emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, static_cast<uint32_t>(AF_INET));
+        emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EACCES);
+        emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, static_cast<uint32_t>(AF_INET6));
+        emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EACCES);
+        emit(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, static_cast<uint32_t>(AF_PACKET));
+        emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EACCES);
+#endif
+    }
+
+    emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+
+    struct sock_fprog fprog{};
+    fprog.len = static_cast<unsigned short>(n);
+    fprog.filter = prog;
+    ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog);
+}
+#endif
+
 SpawnedPosixProcess spawn_posix_sandboxed(const SandboxCommandSpec& spec) {
     SpawnedPosixProcess out;
     int pipefd[2] = {-1, -1};
@@ -1503,6 +1612,10 @@ SpawnedPosixProcess spawn_posix_sandboxed(const SandboxCommandSpec& spec) {
                                            rw_file_ptrs.data(), rw_file_ptrs.size());
             }
 #endif
+#ifdef DUSTCODE_HAS_LINUX_SECCOMP
+            apply_linux_seccomp_child(spec.policy == SandboxPolicy::ReadOnly ||
+                                      spec.policy == SandboxPolicy::WorkspaceWrite);
+#endif
         }
         const char* argv[] = {"/bin/sh", "-c", cmd_str.c_str(), nullptr};
         ::execve("/bin/sh", const_cast<char* const*>(argv), envp.data());
@@ -1523,11 +1636,13 @@ SpawnedPosixProcess spawn_posix_sandboxed(const SandboxCommandSpec& spec) {
         out.backend = "linux-landlock";
         out.sandbox_enforced = true;
         out.isolation_summary = "Linux Landlock LSM (ABI v" + std::to_string(landlock_abi) +
+                                ") + Seccomp-BPF(" + ((spec.policy == SandboxPolicy::WorkspaceNetwork) ? "AntiEscape" : "Kernel-NoNet+AntiEscape") +
                                 ") + NO_NEW_PRIVS + RLIMIT(Core=0,FSize=512MB) + SanitizedEnv";
     } else {
         out.backend = "posix-sandbox";
         out.sandbox_enforced = true;
-        out.isolation_summary = "POSIX Hardened (NO_NEW_PRIVS + RLIMIT(Core=0,FSize=512MB) + SanitizedEnv)";
+        out.isolation_summary = "Linux Seccomp-BPF(" + std::string((spec.policy == SandboxPolicy::WorkspaceNetwork) ? "AntiEscape" : "Kernel-NoNet+AntiEscape") +
+                                ") + NO_NEW_PRIVS + RLIMIT(Core=0,FSize=512MB) + SanitizedEnv";
     }
     out.ok = true;
     return out;
@@ -2309,6 +2424,32 @@ SandboxSelfTestReport run_os_sandbox_selftest(const std::filesystem::path& works
             "Direct git allowed; chained shell commands stay locked inside AppContainer"
         });
     }
+
+#ifndef _WIN32
+#ifdef DUSTCODE_HAS_LINUX_SECCOMP
+    // 6. Linux Kernel Seccomp-BPF blocks AF_INET outbound socket in WorkspaceWrite (No-Net)
+    {
+        SandboxCommandSpec sp;
+        sp.cwd = probe_ws;
+        sp.workspace_root = probe_ws;
+        sp.policy = SandboxPolicy::WorkspaceWrite;
+        sp.timeout_sec = 15;
+        sp.command = "python3 -c \"import socket; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.close()\" 2>&1";
+        auto r = run_sandboxed_command(sp);
+        bool blocked = (r.exit_code != 0) &&
+                       (r.output.find("PermissionError") != std::string::npos ||
+                        r.output.find("Permission denied") != std::string::npos ||
+                        r.output.find("EACCES") != std::string::npos ||
+                        r.output.find("Operation not permitted") != std::string::npos);
+        rep.checks.push_back({
+            "Linux Kernel Seccomp-BPF Network Block (No-Net)",
+            blocked,
+            blocked ? "Seccomp-BPF denied AF_INET socket at kernel level (EACCES)"
+                    : ("Unexpected net probe output (exit=" + std::to_string(r.exit_code) + "): " + r.output.substr(0, 120))
+        });
+    }
+#endif
+#endif
 
 #ifdef _WIN32
     // 6. Windows .git/hooks write-deny ACE active inside writable workspace

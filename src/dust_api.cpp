@@ -232,7 +232,7 @@ HttpRequest DustApiClient::make_request(const std::string& method, const std::st
     req.url = snap.api_base_url() + path;
     req.headers["Authorization"] = "Bearer " + snap.access_token;
     req.headers["Accept"] = "application/json";
-    req.headers["User-Agent"] = "DustCode Desktop/2.6.0";
+    req.headers["User-Agent"] = "DustCode Desktop/3.0.0";
     if (!body.empty()) {
         req.headers["Content-Type"] = "application/json";
         req.body = body;
@@ -514,6 +514,7 @@ DustApiResult DustApiClient::get_conversation(const std::string& conversation_id
                 } else {
                     rec.author_name = "Agent";
                 }
+                rec.chain_of_thought = m.get("chainOfThought").as_string_or("");
                 const Json& acts = m.get("actions");
                 if (acts.is_array()) {
                     for (const auto& act : acts.as_array()) {
@@ -521,6 +522,21 @@ DustApiResult DustApiClient::get_conversation(const std::string& conversation_id
                         std::string aname = act.get("functionCallName").as_string_or(
                             act.get("type").as_string_or("tool"));
                         rec.tool_summaries.push_back(aname);
+                        const Json& gfiles = act.get("generatedFiles");
+                        if (gfiles.is_array()) {
+                            for (const auto& gf : gfiles.as_array()) {
+                                if (!gf.is_object()) continue;
+                                if (gf.get("hidden").as_bool(false)) continue;
+                                GeneratedFileRef ref;
+                                ref.file_id = gf.get("fileId").as_string_or("");
+                                ref.file_path = gf.get("filePath").as_string_or("");
+                                ref.title = gf.get("title").as_string_or(ref.file_path);
+                                ref.content_type = gf.get("contentType").as_string_or("application/octet-stream");
+                                if (!ref.file_id.empty() || !ref.file_path.empty()) {
+                                    rec.generated_files.push_back(std::move(ref));
+                                }
+                            }
+                        }
                     }
                 }
             } else if (rec.type == "content_fragment") {
@@ -1700,6 +1716,523 @@ DustApiResult DustApiClient::mcp_stream_requests(
     if (!resp.ok()) {
         res.error = extract_api_error(resp);
         return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+
+Json ConversationConsumption::to_json() const {
+    Json j = Json::object();
+    j.set("billedCredits", billed_credits);
+    j.set("hasDetails", has_details);
+    j.set("agentWorkCredits", agent_work_credits);
+    Json t_arr = Json::array();
+    for (const auto& t : tools) {
+        Json o = Json::object();
+        o.set("label", t.label);
+        o.set("internalMCPServerName", t.internal_mcp_server_name);
+        o.set("toolName", t.tool_name);
+        o.set("callCount", t.call_count);
+        o.set("attributedCredits", t.attributed_credits);
+        o.set("directCredits", t.direct_credits);
+        o.set("pending", t.pending);
+        t_arr.push_back(std::move(o));
+    }
+    j.set("tools", std::move(t_arr));
+    Json m_arr = Json::array();
+    for (const auto& m : models) {
+        Json o = Json::object();
+        o.set("providerId", m.provider_id);
+        o.set("modelId", m.model_id);
+        o.set("displayName", m.display_name);
+        o.set("attributedCredits", m.attributed_credits);
+        m_arr.push_back(std::move(o));
+    }
+    j.set("models", std::move(m_arr));
+    Json a_arr = Json::array();
+    for (const auto& a : agents) {
+        Json o = Json::object();
+        o.set("agentId", a.agent_id);
+        o.set("name", a.name);
+        o.set("billedCredits", a.billed_credits);
+        o.set("agentWorkCredits", a.agent_work_credits);
+        a_arr.push_back(std::move(o));
+    }
+    j.set("agents", std::move(a_arr));
+    return j;
+}
+
+static std::string format_utc_date_offset_days(int offset_days) {
+    std::time_t now = std::time(nullptr) + static_cast<std::time_t>(offset_days) * 86400;
+    std::tm tm_utc{};
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &now);
+#else
+    gmtime_r(&now, &tm_utc);
+#endif
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+                  tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday);
+    return std::string(buf);
+}
+
+static std::string encode_rel_path_segments(const std::string& rel_path) {
+    std::string out;
+    size_t i = 0;
+    while (i < rel_path.size()) {
+        size_t slash = rel_path.find('/', i);
+        std::string seg = (slash == std::string::npos) ? rel_path.substr(i) : rel_path.substr(i, slash - i);
+        if (!seg.empty()) {
+            if (!out.empty()) out.push_back('/');
+            out += url_encode(seg);
+        }
+        if (slash == std::string::npos) break;
+        i = slash + 1;
+    }
+    return out;
+}
+
+DustApiResult DustApiClient::get_conversation_consumption(const std::string& conversation_id,
+                                                          ConversationConsumption& out_consumption) const {
+    DustApiResult res;
+    out_consumption = ConversationConsumption{};
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id) + "/consumption";
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    std::string perr;
+    auto parsed = Json::parse(resp.body, &perr);
+    if (!parsed || !parsed->is_object()) {
+        res.error = "Invalid JSON from conversation consumption: " + perr;
+        return res;
+    }
+    out_consumption.billed_credits = parsed->get("billedCredits").as_double(0.0);
+    const Json& details = parsed->get("details");
+    if (details.is_object()) {
+        out_consumption.has_details = true;
+        out_consumption.agent_work_credits = details.get("agentWorkCredits").as_double(0.0);
+        if (details.get("tools").is_array()) {
+            for (const auto& t : details.get("tools").as_array()) {
+                if (!t.is_object()) continue;
+                ConsumptionToolItem item;
+                item.label = t.get("label").as_string_or(t.get("toolName").as_string_or("tool"));
+                item.internal_mcp_server_name = t.get("internalMCPServerName").as_string_or("");
+                item.tool_name = t.get("toolName").as_string_or("");
+                item.call_count = t.get("callCount").as_int(0);
+                item.attributed_credits = t.get("attributedCredits").as_double(0.0);
+                item.direct_credits = t.get("directCredits").as_double(0.0);
+                item.pending = t.get("pending").as_bool(false);
+                out_consumption.tools.push_back(std::move(item));
+            }
+        }
+        if (details.get("models").is_array()) {
+            for (const auto& m : details.get("models").as_array()) {
+                if (!m.is_object()) continue;
+                ConsumptionModelItem item;
+                item.provider_id = m.get("providerId").as_string_or("");
+                item.model_id = m.get("modelId").as_string_or("");
+                item.display_name = m.get("displayName").as_string_or(item.model_id);
+                item.attributed_credits = m.get("attributedCredits").as_double(0.0);
+                out_consumption.models.push_back(std::move(item));
+            }
+        }
+        if (details.get("agents").is_array()) {
+            for (const auto& a : details.get("agents").as_array()) {
+                if (!a.is_object()) continue;
+                ConsumptionAgentItem item;
+                item.agent_id = a.get("agentId").as_string_or("");
+                item.name = a.get("name").as_string_or(item.agent_id);
+                item.billed_credits = a.get("billedCredits").as_double(0.0);
+                item.agent_work_credits = a.get("agentWorkCredits").as_double(0.0);
+                out_consumption.agents.push_back(std::move(item));
+            }
+        }
+    }
+    res.ok = true;
+    res.data = std::move(*parsed);
+    return res;
+}
+
+DustApiResult DustApiClient::get_workspace_credits_and_analytics(int days, Json& out_summary) const {
+    DustApiResult res;
+    out_summary = Json::object();
+    AppConfig snap = config();
+    if (days < 1) days = 1;
+    if (days > 90) days = 90;
+    std::string start_date = format_utc_date_offset_days(-days);
+    std::string end_date = format_utc_date_offset_days(0);
+    out_summary.set("startDate", start_date);
+    out_summary.set("endDate", end_date);
+    out_summary.set("days", days);
+
+    // 1. Probe browser/user credit balance endpoint if accessible to the caller's token
+    bool has_live_balance = false;
+    double api_remaining = -1.0;
+    double api_total = -1.0;
+    double api_used = -1.0;
+    std::string api_seat_type;
+    std::string balance_note;
+    {
+        std::string bal_path = "/api/w/" + url_encode(snap.workspace_id) + "/credits";
+        HttpResponse bal_resp = execute_with_auth_retry("GET", bal_path);
+        out_summary.set("balanceHttpStatus", bal_resp.status_code);
+        if (bal_resp.ok()) {
+            auto bp = Json::parse(bal_resp.body);
+            if (bp && bp->is_object()) {
+                const Json& root_b = bp->contains("credits") && bp->get("credits").is_object()
+                                         ? bp->get("credits")
+                                         : *bp;
+                if (root_b.contains("remainingCredits")) {
+                    api_remaining = root_b.get("remainingCredits").as_double(-1.0);
+                    has_live_balance = (api_remaining >= 0.0);
+                } else if (root_b.contains("remaining")) {
+                    api_remaining = root_b.get("remaining").as_double(-1.0);
+                    has_live_balance = (api_remaining >= 0.0);
+                }
+                if (root_b.contains("totalCredits")) api_total = root_b.get("totalCredits").as_double(-1.0);
+                else if (root_b.contains("allocatedCredits")) api_total = root_b.get("allocatedCredits").as_double(-1.0);
+                if (root_b.contains("consumedCredits")) api_used = root_b.get("consumedCredits").as_double(-1.0);
+                else if (root_b.contains("usedCredits")) api_used = root_b.get("usedCredits").as_double(-1.0);
+                api_seat_type = root_b.get("seatType").as_string_or(root_b.get("plan").as_string_or(""));
+                if (has_live_balance) balance_note = "Live balance from Dust.tt";
+            }
+        }
+        if (!has_live_balance) {
+            balance_note = "Dust v1 public API exposes billed credits per conversation & admin analytics, not live personal remaining seat credits (HTTP " +
+                           std::to_string(bal_resp.status_code) + "). Set your seat tier/balance below or open dust.tt Credits.";
+        }
+    }
+    out_summary.set("hasLiveBalance", has_live_balance);
+    out_summary.set("apiRemainingCredits", api_remaining);
+    out_summary.set("apiTotalCredits", api_total);
+    out_summary.set("apiUsedCredits", api_used);
+    out_summary.set("apiSeatType", api_seat_type);
+    out_summary.set("balanceNote", balance_note);
+
+    // 2. Official v1 Workspace Analytics Export (table=users & table=agents; admin scope required)
+    bool analytics_ok = false;
+    int analytics_status = 0;
+    std::string analytics_note;
+    double workspace_total_credits = 0.0;
+    double my_analytics_credits = 0.0;
+    Json top_agents = Json::array();
+    Json top_users = Json::array();
+
+    {
+        std::string u_path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                             "/analytics/export?table=users&startDate=" + url_encode(start_date) +
+                             "&endDate=" + url_encode(end_date) + "&format=json";
+        HttpResponse u_resp = execute_with_auth_retry("GET", u_path);
+        analytics_status = u_resp.status_code;
+        if (u_resp.ok()) {
+            auto up = Json::parse(u_resp.body);
+            const Json* rows = nullptr;
+            if (up && up->is_array()) rows = &(*up);
+            else if (up && up->is_object() && up->get("data").is_array()) rows = &up->get("data");
+            if (rows) {
+                analytics_ok = true;
+                for (const auto& row : rows->as_array()) {
+                    if (!row.is_object()) continue;
+                    double cr = row.get("credits").as_double(row.get("totalCredits").as_double(0.0));
+                    workspace_total_credits += cr;
+                    std::string em = row.get("email").as_string_or(row.get("userEmail").as_string_or(""));
+                    if (!snap.user_email.empty() && em == snap.user_email) {
+                        my_analytics_credits += cr;
+                    }
+                    if (top_users.size() < 20) {
+                        Json uo = Json::object();
+                        uo.set("name", row.get("name").as_string_or(row.get("userName").as_string_or(em)));
+                        uo.set("email", em);
+                        uo.set("messages", row.get("messages").as_int(row.get("messageCount").as_int(0)));
+                        uo.set("credits", cr);
+                        top_users.push_back(std::move(uo));
+                    }
+                }
+            }
+        } else if (u_resp.status_code == 403 || u_resp.status_code == 401) {
+            analytics_note = "Workspace-wide 30d analytics requires a workspace admin token (HTTP " +
+                             std::to_string(u_resp.status_code) + "). Per-conversation billed credits still work for all users.";
+        } else {
+            analytics_note = extract_api_error(u_resp);
+        }
+    }
+
+    if (analytics_ok) {
+        std::string a_path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                             "/analytics/export?table=agents&startDate=" + url_encode(start_date) +
+                             "&endDate=" + url_encode(end_date) + "&format=json";
+        HttpResponse a_resp = execute_with_auth_retry("GET", a_path);
+        if (a_resp.ok()) {
+            auto ap = Json::parse(a_resp.body);
+            const Json* rows = nullptr;
+            if (ap && ap->is_array()) rows = &(*ap);
+            else if (ap && ap->is_object() && ap->get("data").is_array()) rows = &ap->get("data");
+            if (rows) {
+                for (const auto& row : rows->as_array()) {
+                    if (!row.is_object() || top_agents.size() >= 20) continue;
+                    Json ao = Json::object();
+                    ao.set("name", row.get("name").as_string_or(row.get("agentName").as_string_or("Agent")));
+                    ao.set("messages", row.get("messages").as_int(row.get("messageCount").as_int(0)));
+                    ao.set("credits", row.get("credits").as_double(row.get("totalCredits").as_double(0.0)));
+                    top_agents.push_back(std::move(ao));
+                }
+            }
+        }
+    }
+
+    out_summary.set("analyticsAvailable", analytics_ok);
+    out_summary.set("analyticsHttpStatus", analytics_status);
+    out_summary.set("analyticsNote", analytics_note);
+    out_summary.set("workspaceTotalCredits", workspace_total_credits);
+    out_summary.set("myAnalyticsCredits", my_analytics_credits);
+    out_summary.set("topUsers", std::move(top_users));
+    out_summary.set("topAgents", std::move(top_agents));
+
+    res.ok = true;
+    res.status_code = 200;
+    return res;
+}
+
+DustApiResult DustApiClient::submit_message_feedback(const std::string& conversation_id,
+                                                     const std::string& message_id,
+                                                     const std::string& thumb_direction,
+                                                     const std::string& feedback_content) const {
+    DustApiResult res;
+    AppConfig snap = config();
+    Json body = Json::object();
+    body.set("thumbDirection", thumb_direction == "down" ? "down" : "up");
+    if (!feedback_content.empty()) body.set("feedbackContent", feedback_content);
+    body.set("isConversationShared", false);
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id) +
+                       "/messages/" + url_encode(message_id) + "/feedbacks";
+    HttpResponse resp = execute_with_auth_retry("POST", path, body.dump());
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+DustApiResult DustApiClient::delete_message_feedback(const std::string& conversation_id,
+                                                     const std::string& message_id) const {
+    DustApiResult res;
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id) +
+                       "/messages/" + url_encode(message_id) + "/feedbacks";
+    HttpResponse resp = execute_with_auth_retry("DELETE", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+DustApiResult DustApiClient::get_conversation_feedbacks(const std::string& conversation_id,
+                                                        Json& out_feedbacks) const {
+    DustApiResult res;
+    out_feedbacks = Json::array();
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id) + "/feedbacks";
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    auto parsed = Json::parse(resp.body);
+    if (parsed && parsed->is_object() && parsed->get("feedbacks").is_array()) {
+        out_feedbacks = parsed->get("feedbacks");
+    } else if (parsed && parsed->is_array()) {
+        out_feedbacks = *parsed;
+    }
+    res.ok = true;
+    return res;
+}
+
+DustApiResult DustApiClient::edit_message(const std::string& conversation_id,
+                                          const std::string& message_id,
+                                          const std::string& content,
+                                          const std::string& agent_sid,
+                                          Json& out_response) const {
+    DustApiResult res;
+    out_response = Json::object();
+    AppConfig snap = config();
+    Json mentions = Json::array();
+    if (!agent_sid.empty()) {
+        Json m = Json::object();
+        m.set("configurationId", agent_sid);
+        mentions.push_back(std::move(m));
+    }
+    Json body = Json::object();
+    body.set("content", content);
+    body.set("mentions", std::move(mentions));
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id) +
+                       "/messages/" + url_encode(message_id) + "/edit";
+    HttpResponse resp = execute_with_auth_retry("POST", path, body.dump());
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    auto parsed = Json::parse(resp.body);
+    if (parsed && parsed->is_object()) out_response = std::move(*parsed);
+    res.ok = true;
+    return res;
+}
+
+DustApiResult DustApiClient::get_conversation_sharing(const std::string& conversation_id,
+                                                      Json& out_sharing) const {
+    DustApiResult res;
+    out_sharing = Json::object();
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id) + "/sharing";
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    auto parsed = Json::parse(resp.body);
+    if (parsed && parsed->is_object()) {
+        out_sharing = parsed->contains("sharing") ? parsed->get("sharing") : *parsed;
+    }
+    res.ok = true;
+    return res;
+}
+
+DustApiResult DustApiClient::update_conversation_sharing(const std::string& conversation_id,
+                                                         const Json& changes_array) const {
+    DustApiResult res;
+    AppConfig snap = config();
+    Json body = Json::object();
+    body.set("changes", changes_array);
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id) + "/sharing";
+    HttpResponse resp = execute_with_auth_retry("PATCH", path, body.dump());
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+DustApiResult DustApiClient::download_conversation_file(const std::string& conversation_id,
+                                                        const std::string& rel_path,
+                                                        std::string& out_content) const {
+    DustApiResult res;
+    out_content.clear();
+    AppConfig snap = config();
+    std::string encoded_rel = encode_rel_path_segments(rel_path);
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+                       "/assistant/conversations/" + url_encode(conversation_id) +
+                       "/files/" + encoded_rel;
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    out_content = std::move(resp.body);
+    res.ok = true;
+    return res;
+}
+
+DustApiResult DustApiClient::search_workspace_nodes(const std::string& query,
+                                                    const std::vector<std::string>& space_ids,
+                                                    Json& out_results) const {
+    DustApiResult res;
+    out_results = Json::array();
+    AppConfig snap = config();
+    Json body = Json::object();
+    body.set("query", query);
+    body.set("includeDataSources", true);
+    if (!space_ids.empty()) {
+        Json sp = Json::array();
+        for (const auto& id : space_ids) {
+            if (!id.empty()) sp.push_back(id);
+        }
+        if (!sp.empty()) body.set("spaceIds", std::move(sp));
+    }
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/search";
+    HttpResponse resp = execute_with_auth_retry("POST", path, body.dump());
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    auto parsed = Json::parse(resp.body);
+    if (parsed && parsed->is_object()) {
+        if (parsed->get("nodes").is_array()) out_results = parsed->get("nodes");
+        else if (parsed->get("results").is_array()) out_results = parsed->get("results");
+    } else if (parsed && parsed->is_array()) {
+        out_results = *parsed;
+    }
+    res.ok = true;
+    return res;
+}
+
+DustApiResult DustApiClient::get_mention_suggestions(const std::string& query,
+                                                     const std::string& conversation_id,
+                                                     Json& out_suggestions) const {
+    DustApiResult res;
+    out_suggestions = Json::array();
+    AppConfig snap = config();
+    std::string path;
+    if (!conversation_id.empty()) {
+        path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+               "/assistant/conversations/" + url_encode(conversation_id) +
+               "/mentions/suggestions?query=" + url_encode(query);
+    } else {
+        path = "/api/v1/w/" + url_encode(snap.workspace_id) +
+               "/assistant/mentions/suggestions?query=" + url_encode(query);
+    }
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    auto parsed = Json::parse(resp.body);
+    if (parsed && parsed->is_object() && parsed->get("suggestions").is_array()) {
+        out_suggestions = parsed->get("suggestions");
+    }
+    res.ok = true;
+    return res;
+}
+
+DustApiResult DustApiClient::list_triggers(Json& out_triggers) const {
+    DustApiResult res;
+    out_triggers = Json::array();
+    AppConfig snap = config();
+    std::string path = "/api/v1/w/" + url_encode(snap.workspace_id) + "/triggers";
+    HttpResponse resp = execute_with_auth_retry("GET", path);
+    res.status_code = resp.status_code;
+    if (!resp.ok()) {
+        res.error = extract_api_error(resp);
+        return res;
+    }
+    auto parsed = Json::parse(resp.body);
+    if (parsed && parsed->is_object() && parsed->get("triggers").is_array()) {
+        out_triggers = parsed->get("triggers");
+    } else if (parsed && parsed->is_array()) {
+        out_triggers = *parsed;
     }
     res.ok = true;
     return res;

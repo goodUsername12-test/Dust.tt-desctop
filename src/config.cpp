@@ -495,6 +495,9 @@ AppConfig load_config(const std::filesystem::path& path) {
     }
     cfg.redact_secrets = j.get("redact_secrets").as_bool(true);
     cfg.protect_git_internals = j.get("protect_git_internals").as_bool(true);
+    cfg.credit_seat_tier = j.get("credit_seat_tier").as_string_or("");
+    cfg.credit_monthly_budget = j.get("credit_monthly_budget").as_double(0.0);
+    cfg.credit_remaining_override = j.get("credit_remaining_override").as_double(-1.0);
     return cfg;
 }
 
@@ -548,6 +551,9 @@ bool save_config(const AppConfig& cfg, const std::filesystem::path& path, std::s
     j.set("max_tool_rounds", cfg.max_tool_rounds);
     j.set("command_timeout_sec", cfg.command_timeout_sec);
     j.set("allow_outside_workspace", cfg.allow_outside_workspace);
+    if (!cfg.credit_seat_tier.empty()) j.set("credit_seat_tier", cfg.credit_seat_tier);
+    if (cfg.credit_monthly_budget > 0.0) j.set("credit_monthly_budget", cfg.credit_monthly_budget);
+    if (cfg.credit_remaining_override >= 0.0) j.set("credit_remaining_override", cfg.credit_remaining_override);
 
     std::filesystem::path tmp_path = path;
     tmp_path += ".tmp";

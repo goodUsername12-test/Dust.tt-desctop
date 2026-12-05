@@ -340,7 +340,7 @@ std::optional<Json> McpBridge::handle_jsonrpc(const Json& request) {
         result.set("capabilities", std::move(caps));
         Json server_info = Json::object();
         server_info.set("name", "dustcode-desktop");
-        server_info.set("version", "2.6.0");
+        server_info.set("version", "3.0.0");
         result.set("serverInfo", std::move(server_info));
         result.set("instructions", tools_.build_mcp_server_instructions());
         resp.set("result", std::move(result));

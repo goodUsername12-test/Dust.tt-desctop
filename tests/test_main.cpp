@@ -224,7 +224,47 @@ private:
         std::string method, target;
         fl >> method >> target;
 
-        if (method == "GET" && target.find("/assistant/agent_configurations") != std::string::npos) {
+        if (method == "GET" && target.find("/assistant/conversations/c30/consumption") != std::string::npos) {
+            send_json(client_fd, 200,
+                      R"({"billedCredits":14.75,"details":{"agentWorkCredits":9.25,"tools":[{"label":"GitHub","internalMCPServerName":"github","toolName":"list_issues","callCount":3,"attributedCredits":5.5,"directCredits":3.0,"pending":false}],"models":[{"providerId":"anthropic","modelId":"claude-sonnet-5-5","displayName":"Claude Sonnet 5.5","attributedCredits":14.75}],"agents":[{"agentId":"dust","name":"Dust","pictureUrl":null,"billedCredits":14.75,"agentWorkCredits":9.25,"tools":[],"models":[]}]}})");
+        } else if (method == "GET" && target.find("/api/w/w_v30/credits") != std::string::npos) {
+            send_json(client_fd, 200,
+                      R"({"remainingCredits":7450.25,"totalCredits":8000,"usedCredits":549.75,"seatType":"pro"})");
+        } else if (method == "GET" && target.find("/analytics/export?table=users") != std::string::npos) {
+            send_json(client_fd, 200,
+                      R"([{"name":"Alice","email":"alice@test.dev","messages":42,"credits":128.5}])");
+        } else if (method == "GET" && target.find("/analytics/export?table=agents") != std::string::npos) {
+            send_json(client_fd, 200,
+                      R"([{"name":"Dust","messages":42,"credits":128.5}])");
+        } else if (method == "POST" && target.find("/messages/am_30/feedbacks") != std::string::npos) {
+            send_json(client_fd, 200, R"({"success":true})");
+        } else if (method == "DELETE" && target.find("/messages/am_30/feedbacks") != std::string::npos) {
+            send_json(client_fd, 200, R"({"success":true})");
+        } else if (method == "POST" && target.find("/messages/um_30/edit") != std::string::npos) {
+            send_json(client_fd, 200, R"({"message":{"sId":"um_30","content":"Edited prompt"}})");
+        } else if (method == "GET" && target.find("/assistant/conversations/c30/sharing") != std::string::npos) {
+            send_json(client_fd, 200,
+                      R"({"sharing":{"owner":{"id":"u1","email":"owner@test.dev"},"members":[{"id":"u2","email":"dev@test.dev"}],"groups":[{"id":"g1","name":"Engineering"}],"keys":[]}})");
+        } else if (method == "PATCH" && target.find("/assistant/conversations/c30/sharing") != std::string::npos) {
+            send_json(client_fd, 200, R"({"success":true})");
+        } else if (method == "PATCH" && target.find("/assistant/conversations/c30") != std::string::npos) {
+            send_json(client_fd, 200, R"({"success":true})");
+        } else if (method == "POST" && target.find("/api/v1/w/w_v30/search") != std::string::npos) {
+            send_json(client_fd, 200,
+                      R"({"nodes":[{"internalId":"n1","title":"Architecture Spec","mimeType":"text/markdown","sourceUrl":"https://notion.so/spec","dataSource":{"name":"Notion"}}]})");
+        } else if (method == "GET" && target.find("/assistant/conversations/c30/files/") != std::string::npos) {
+            send_json(client_fd, 200, "generated artifact content v3.0");
+        } else if (method == "GET" && target.find("/mentions/suggestions") != std::string::npos) {
+            send_json(client_fd, 200,
+                      R"({"suggestions":[{"id":"dust","type":"agent","label":"Dust","pictureUrl":"","description":"General"}]})");
+        } else if (method == "GET" && target.find("/assistant/conversations/c30") != std::string::npos) {
+            send_json(client_fd, 200,
+                      R"({"conversation":{"sId":"c30","title":"Studio v3 Chat","content":[[{"sId":"um_30","type":"user_message","content":"Hello","user":{"fullName":"Alice"}}],[{"sId":"am_30","type":"agent_message","content":"Done!","chainOfThought":"Checked files","configuration":{"sId":"dust","name":"Dust"},"actions":[{"functionCallName":"read_file","generatedFiles":[{"fileId":"","filePath":"conversation-c30/report.md","title":"report.md","contentType":"text/markdown"}]}]}]]}})");
+
+        } else if (method == "GET" && target.find("/api/v1/w/w_v30/triggers") != std::string::npos) {
+            send_json(client_fd, 200,
+                      R"({"triggers":[{"sId":"trg_1","name":"Daily Summary","kind":"schedule","status":"enabled"}]})");
+        } else if (method == "GET" && target.find("/assistant/agent_configurations") != std::string::npos) {
             Json resp = Json::object();
             Json arr = Json::array();
             Json a = Json::object();
@@ -800,7 +840,7 @@ void test_oauth_models_spaces_and_native_bridge() {
     std::filesystem::create_directories(tmp_dir, ec);
     std::filesystem::path cfg_path = tmp_dir / "config.json";
 
-    CHECK(std::string(dc_version()) == "2.6.0");
+    CHECK(std::string(dc_version()) == "3.0.0");
     DcHandle* h = dc_create(cfg_path.string().c_str(), tmp_dir.string().c_str());
     CHECK(h != nullptr);
 
@@ -1146,7 +1186,7 @@ void test_v22_mcp_scopes_workdir_and_pods() {
         CHECK(init_res.has_value());
         CHECK(init_res->get("id").as_int(-1) == 0);
         CHECK(init_res->get("result").get("protocolVersion").as_string_or("") == "2025-11-25");
-        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "2.6.0");
+        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "3.0.0");
         CHECK(init_res->get("result").get("instructions").as_string_or("").find("DustCode Desktop") != std::string::npos);
 
         Json notif = Json::parse(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").value();
@@ -1920,6 +1960,134 @@ int main() {
         CHECK(!ror.ok && ror.denied);
 
         std::filesystem::remove_all(tmp_v26, ec26);
+    }
+
+
+    // v3.0.0 Studio Browser Parity (Credits/Consumption/Analytics/Feedback/Edit/Sharing/Knowledge/Files/Triggers) & Seccomp-BPF test:
+    {
+        std::cout << "Running test_v30_credits_browser_parity_and_seccomp...\n" << std::flush;
+        auto tmp_v30 = std::filesystem::temp_directory_path() / "dustcode_test_v30";
+        std::error_code ec30;
+        std::filesystem::remove_all(tmp_v30, ec30);
+        std::filesystem::create_directories(tmp_v30, ec30);
+        auto cfg_path30 = tmp_v30 / "config.json";
+
+        // Test credit budget persistence in config.cpp
+        {
+            AppConfig c;
+            c.workspace_id = "w_v30";
+            c.access_token = "sk-v30";
+            c.credit_seat_tier = "pro";
+            c.credit_monthly_budget = 8000.0;
+            c.credit_remaining_override = 6420.5;
+            CHECK(save_config(c, cfg_path30));
+            AppConfig reloaded = load_config(cfg_path30);
+            CHECK(reloaded.credit_seat_tier == "pro");
+            CHECK(reloaded.credit_monthly_budget > 7999.0 && reloaded.credit_monthly_budget < 8001.0);
+            CHECK(reloaded.credit_remaining_override > 6420.0 && reloaded.credit_remaining_override < 6421.0);
+        }
+
+        // Test live OS sandbox self-test (on Linux verifies Seccomp-BPF No-Net; on Windows verifies AppContainer + mitigations)
+        {
+            auto sb_rep = run_os_sandbox_selftest(tmp_v30);
+            CHECK(sb_rep.ok);
+            CHECK(sb_rep.checks.size() >= 6);
+        }
+
+        MockDustServer srv30;
+        CHECK(srv30.start());
+
+        DcHandle* h = dc_create(cfg_path30.string().c_str(), tmp_v30.string().c_str());
+        CHECK(h != nullptr);
+        auto call30 = [&](const Json& req) -> Json {
+            char* raw = dc_call_json(h, req.dump().c_str());
+            std::string str = raw ? raw : "{}";
+            dc_free_string(raw);
+            auto parsed = Json::parse(str);
+            return parsed ? *parsed : Json::object();
+        };
+
+        Json sc = Json::object();
+        sc.set("cmd", "save_config");
+        sc.set("workspaceId", "w_v30");
+        sc.set("accessToken", "sk-v30");
+        sc.set("customApiUrl", srv30.base_url());
+        CHECK(call30(sc).get("ok").as_bool(false));
+
+        // 1. Conversation consumption (exact Dust credits breakdown)
+        Json rc = Json::object(); rc.set("cmd", "get_conversation_consumption"); rc.set("conversationId", "c30");
+        Json r_cons = call30(rc);
+        CHECK(r_cons.get("ok").as_bool(false));
+        CHECK(r_cons.get("consumption").get("billedCredits").as_double(0.0) > 14.7);
+        CHECK(r_cons.get("consumption").get("tools").size() == 1);
+        CHECK(r_cons.get("consumption").get("models").size() == 1);
+
+        // 2. Workspace credits balance & analytics + set_credit_budget
+        Json rca = Json::object(); rca.set("cmd", "get_credits_and_analytics"); rca.set("days", 30);
+        Json r_ana = call30(rca);
+        CHECK(r_ana.get("ok").as_bool(false));
+        CHECK(r_ana.get("summary").get("hasLiveBalance").as_bool(false));
+        CHECK(r_ana.get("summary").get("apiRemainingCredits").as_double(0.0) > 7450.0);
+        CHECK(r_ana.get("summary").get("analyticsAvailable").as_bool(false));
+        CHECK(r_ana.get("summary").get("topAgents").size() == 1);
+
+        Json rsb = Json::object(); rsb.set("cmd", "set_credit_budget"); rsb.set("seatTier", "max"); rsb.set("monthlyBudget", 40000.0); rsb.set("remainingOverride", 39500.0);
+        Json r_sb = call30(rsb);
+        CHECK(r_sb.get("creditSeatTier").as_string_or("") == "max");
+
+        // 3. Feedback up + delete
+        Json rfb = Json::object(); rfb.set("cmd", "submit_feedback"); rfb.set("conversationId", "c30"); rfb.set("messageId", "am_30"); rfb.set("thumbDirection", "up");
+        CHECK(call30(rfb).get("ok").as_bool(false));
+        Json dfb = Json::object(); dfb.set("cmd", "delete_feedback"); dfb.set("conversationId", "c30"); dfb.set("messageId", "am_30");
+        CHECK(call30(dfb).get("ok").as_bool(false));
+
+        // 4. Edit message + rename conversation
+        Json rem = Json::object(); rem.set("cmd", "edit_message"); rem.set("conversationId", "c30"); rem.set("messageId", "um_30"); rem.set("content", "Edited prompt");
+        CHECK(call30(rem).get("ok").as_bool(false));
+        Json rrn = Json::object(); rrn.set("cmd", "rename_conversation"); rrn.set("conversationId", "c30"); rrn.set("title", "Renamed Studio Chat");
+        CHECK(call30(rrn).get("ok").as_bool(false));
+
+        // 5. Sharing get + patch
+        Json rsg = Json::object(); rsg.set("cmd", "get_conversation_sharing"); rsg.set("conversationId", "c30");
+        Json r_sh = call30(rsg);
+        CHECK(r_sh.get("ok").as_bool(false));
+        CHECK(r_sh.get("sharing").get("members").size() == 1);
+        Json rsp = Json::object(); rsp.set("cmd", "update_conversation_sharing"); rsp.set("conversationId", "c30");
+        Json chg = Json::array(); Json c1 = Json::object(); c1.set("email", "new@test.dev"); c1.set("permission", "write"); chg.push_back(std::move(c1));
+        rsp.set("changes", std::move(chg));
+        CHECK(call30(rsp).get("ok").as_bool(false));
+
+        // 6. Workspace knowledge search
+        Json rks = Json::object(); rks.set("cmd", "search_workspace"); rks.set("query", "Architecture");
+        Json r_k = call30(rks);
+        CHECK(r_k.get("ok").as_bool(false));
+        CHECK(r_k.get("nodes").size() == 1);
+
+        // 7. Get conversation with generatedFiles + download conversation file + export markdown
+        Json rgc = Json::object(); rgc.set("cmd", "get_conversation"); rgc.set("conversationId", "c30");
+        Json r_gc = call30(rgc);
+        CHECK(r_gc.get("ok").as_bool(false));
+        CHECK(r_gc.get("messages").size() == 2);
+        CHECK(r_gc.get("messages").at_index(1).get("generatedFiles").size() == 1);
+        CHECK(r_gc.get("messages").at_index(1).get("chainOfThought").as_string_or("") == "Checked files");
+
+        Json rdf = Json::object(); rdf.set("cmd", "download_conversation_file"); rdf.set("conversationId", "c30"); rdf.set("filePath", "conversation-c30/report.md");
+        Json r_df = call30(rdf);
+        CHECK(r_df.get("ok").as_bool(false) && r_df.get("content").as_string_or("").find("generated artifact content") != std::string::npos);
+
+        Json rex = Json::object(); rex.set("cmd", "export_conversation"); rex.set("conversationId", "c30"); rex.set("format", "markdown"); rex.set("destPath", "exported.md");
+        Json r_ex = call30(rex);
+        CHECK(r_ex.get("ok").as_bool(false) && std::filesystem::exists(tmp_v30 / "exported.md"));
+
+        // 8. Mentions & Triggers
+        Json rms = Json::object(); rms.set("cmd", "get_mention_suggestions"); rms.set("query", "du"); rms.set("conversationId", "c30");
+        CHECK(call30(rms).get("suggestions").size() == 1);
+        Json rtr = Json::object(); rtr.set("cmd", "list_triggers");
+        CHECK(call30(rtr).get("triggers").size() == 1);
+
+        dc_destroy(h);
+        srv30.stop();
+        std::filesystem::remove_all(tmp_v30, ec30);
     }
 
     std::cout << "DustCode test summary: " << g_passed << " passed, " << g_failed << " failed.\n";

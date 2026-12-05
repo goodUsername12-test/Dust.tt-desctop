@@ -10,13 +10,13 @@
             <views:StringNotEmptyToVisConverter x:Key="StrToVis" />
 
             <!-- Claude Code + Dust.tt Dark Palette -->
-            <SolidColorBrush x:Key="BgCanvas" Color="#0D1117" />
-            <SolidColorBrush x:Key="BgSidebar" Color="#111620" />
-            <SolidColorBrush x:Key="BgPanel" Color="#161C28" />
-            <SolidColorBrush x:Key="BgCard" Color="#1B2230" />
+            <SolidColorBrush x:Key="BgCanvas" Color="#0A0E15" />
+            <SolidColorBrush x:Key="BgSidebar" Color="#0F141F" />
+            <SolidColorBrush x:Key="BgPanel" Color="#141B29" />
+            <SolidColorBrush x:Key="BgCard" Color="#182032" />
             <SolidColorBrush x:Key="BgUserMsg" Color="#172338" />
             <SolidColorBrush x:Key="BgInput" Color="#0F141E" />
-            <SolidColorBrush x:Key="BorderSubtle" Color="#263144" />
+            <SolidColorBrush x:Key="BorderSubtle" Color="#243148" />
             <SolidColorBrush x:Key="BorderFocus" Color="#3B82F6" />
 
             <SolidColorBrush x:Key="TextPrimary" Color="#E6EDF3" />
@@ -316,6 +316,107 @@
                     </Setter.Value>
                 </Setter>
             </Style>
+
+            <SolidColorBrush x:Key="AccentPurple" Color="#A855F7" />
+            <SolidColorBrush x:Key="BgElevated" Color="#1D273B" />
+
+            <!-- Modern Compact Chip Button -->
+            <Style x:Key="ChipButton" TargetType="Button">
+                <Setter Property="Background" Value="#172033" />
+                <Setter Property="Foreground" Value="#CBD5E1" />
+                <Setter Property="FontSize" Value="11" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="Padding" Value="9,3" />
+                <Setter Property="BorderBrush" Value="#2A3A58" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="12" Padding="{TemplateBinding Padding}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Bd" Property="Background" Value="#223251" />
+                                    <Setter TargetName="Bd" Property="BorderBrush" Value="#3B82F6" />
+                                    <Setter Property="Foreground" Value="#FFFFFF" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Slim Dark ScrollBar so zero gray native Windows scrollbars break the Studio dark theme -->
+            <Style TargetType="ScrollBar">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Width" Value="9" />
+                <Setter Property="MinWidth" Value="9" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ScrollBar">
+                            <Grid x:Name="Bg" Background="Transparent" SnapsToDevicePixels="True">
+                                <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                    <Track.Thumb>
+                                        <Thumb>
+                                            <Thumb.Template>
+                                                <ControlTemplate TargetType="Thumb">
+                                                    <Border x:Name="ThumbBd" Background="#2B3A54" CornerRadius="4" Margin="2,1" />
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter TargetName="ThumbBd" Property="Background" Value="#3E547A" />
+                                                        </Trigger>
+                                                        <Trigger Property="IsDragging" Value="True">
+                                                            <Setter TargetName="ThumbBd" Property="Background" Value="#3B82F6" />
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </Thumb.Template>
+                                        </Thumb>
+                                    </Track.Thumb>
+                                </Track>
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+                <Style.Triggers>
+                    <Trigger Property="Orientation" Value="Horizontal">
+                        <Setter Property="Height" Value="9" />
+                        <Setter Property="MinHeight" Value="9" />
+                        <Setter Property="Width" Value="Auto" />
+                        <Setter Property="MinWidth" Value="0" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ScrollBar">
+                                    <Grid Background="Transparent" SnapsToDevicePixels="True">
+                                        <Track x:Name="PART_Track" IsDirectionReversed="False">
+                                            <Track.Thumb>
+                                                <Thumb>
+                                                    <Thumb.Template>
+                                                        <ControlTemplate TargetType="Thumb">
+                                                            <Border x:Name="ThumbBd" Background="#2B3A54" CornerRadius="4" Margin="1,2" />
+                                                            <ControlTemplate.Triggers>
+                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                    <Setter TargetName="ThumbBd" Property="Background" Value="#3E547A" />
+                                                                </Trigger>
+                                                            </ControlTemplate.Triggers>
+                                                        </ControlTemplate>
+                                                    </Thumb.Template>
+                                                </Thumb>
+                                            </Track.Thumb>
+                                        </Track>
+                                    </Grid>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Trigger>
+                </Style.Triggers>
+            </Style>
+
         </ResourceDictionary>
     </Application.Resources>
 </Application>

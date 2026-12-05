@@ -63,6 +63,13 @@ struct ConversationSummary {
     int64_t updated = 0;
 };
 
+struct GeneratedFileRef {
+    std::string file_id;
+    std::string file_path;
+    std::string title;
+    std::string content_type;
+};
+
 struct ConversationMessageRecord {
     std::string sid;
     std::string parent_message_id;
@@ -70,9 +77,45 @@ struct ConversationMessageRecord {
     std::string author_name;
     std::string agent_sid;
     std::string content;
+    std::string chain_of_thought;
     std::string status;
     int64_t created = 0;
     std::vector<std::string> tool_summaries;
+    std::vector<GeneratedFileRef> generated_files;
+};
+
+struct ConsumptionToolItem {
+    std::string label;
+    std::string internal_mcp_server_name;
+    std::string tool_name;
+    int64_t call_count = 0;
+    double attributed_credits = 0.0;
+    double direct_credits = 0.0;
+    bool pending = false;
+};
+
+struct ConsumptionModelItem {
+    std::string provider_id;
+    std::string model_id;
+    std::string display_name;
+    double attributed_credits = 0.0;
+};
+
+struct ConsumptionAgentItem {
+    std::string agent_id;
+    std::string name;
+    double billed_credits = 0.0;
+    double agent_work_credits = 0.0;
+};
+
+struct ConversationConsumption {
+    double billed_credits = 0.0;
+    bool has_details = false;
+    double agent_work_credits = 0.0;
+    std::vector<ConsumptionToolItem> tools;
+    std::vector<ConsumptionModelItem> models;
+    std::vector<ConsumptionAgentItem> agents;
+    Json to_json() const;
 };
 
 struct SpaceInfo {
@@ -283,6 +326,38 @@ public:
 
     DustApiResult cancel_messages(const std::string& conversation_id,
                                   const std::vector<std::string>& message_ids) const;
+
+    // Conversation Consumption (Exact Dust.tt browser credits), Feedback, Edit, Sharing, Generated Files
+    DustApiResult get_conversation_consumption(const std::string& conversation_id,
+                                               ConversationConsumption& out_consumption) const;
+    DustApiResult get_workspace_credits_and_analytics(int days, Json& out_summary) const;
+    DustApiResult submit_message_feedback(const std::string& conversation_id,
+                                          const std::string& message_id,
+                                          const std::string& thumb_direction,
+                                          const std::string& feedback_content = "") const;
+    DustApiResult delete_message_feedback(const std::string& conversation_id,
+                                          const std::string& message_id) const;
+    DustApiResult get_conversation_feedbacks(const std::string& conversation_id,
+                                             Json& out_feedbacks) const;
+    DustApiResult edit_message(const std::string& conversation_id,
+                               const std::string& message_id,
+                               const std::string& content,
+                               const std::string& agent_sid,
+                               Json& out_response) const;
+    DustApiResult get_conversation_sharing(const std::string& conversation_id,
+                                           Json& out_sharing) const;
+    DustApiResult update_conversation_sharing(const std::string& conversation_id,
+                                              const Json& changes_array) const;
+    DustApiResult download_conversation_file(const std::string& conversation_id,
+                                             const std::string& rel_path,
+                                             std::string& out_content) const;
+    DustApiResult search_workspace_nodes(const std::string& query,
+                                         const std::vector<std::string>& space_ids,
+                                         Json& out_results) const;
+    DustApiResult get_mention_suggestions(const std::string& query,
+                                          const std::string& conversation_id,
+                                          Json& out_suggestions) const;
+    DustApiResult list_triggers(Json& out_triggers) const;
 
     // Spaces / Pods, Workspace Tools (MCP Server Views), Skills, Files
     DustApiResult list_spaces(std::vector<SpaceInfo>& out_spaces, bool include_projects = true) const;

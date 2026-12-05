@@ -325,6 +325,9 @@ struct DcHandle {
         out.set("githubAutomation", tools.github_automation().to_json());
         out.set("redactSecrets", tools.redact_secrets_enabled());
         out.set("protectGitInternals", tools.protect_git_internals_enabled());
+        out.set("creditSeatTier", cfg.credit_seat_tier);
+        out.set("creditMonthlyBudget", cfg.credit_monthly_budget);
+        out.set("creditRemainingOverride", cfg.credit_remaining_override);
         Json todos_arr = Json::array();
         for (const auto& t : tools.todos()) {
             Json to = Json::object();
@@ -1105,6 +1108,17 @@ struct DcHandle {
                 Json tools_arr = Json::array();
                 for (const auto& ts : m.tool_summaries) tools_arr.push_back(ts);
                 item.set("tools", std::move(tools_arr));
+                item.set("chainOfThought", m.chain_of_thought);
+                Json gfiles = Json::array();
+                for (const auto& gf : m.generated_files) {
+                    Json go = Json::object();
+                    go.set("fileId", gf.file_id);
+                    go.set("filePath", gf.file_path);
+                    go.set("title", gf.title);
+                    go.set("contentType", gf.content_type);
+                    gfiles.push_back(std::move(go));
+                }
+                item.set("generatedFiles", std::move(gfiles));
                 arr.push_back(std::move(item));
             }
             out.set("messages", std::move(arr));
@@ -1782,6 +1796,305 @@ struct DcHandle {
             return out;
         }
 
+
+        if (cmd == "set_credit_budget") {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                if (req.contains("seatTier")) cfg.credit_seat_tier = req.get("seatTier").as_string_or("");
+                if (req.contains("monthlyBudget")) cfg.credit_monthly_budget = req.get("monthlyBudget").as_double(0.0);
+                if (req.contains("remainingOverride")) cfg.credit_remaining_override = req.get("remainingOverride").as_double(-1.0);
+                save_config(cfg, config_path);
+                api.update_config(cfg);
+            }
+            return build_config_json();
+        }
+
+        if (cmd == "get_conversation_consumption") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            if (cid.empty()) {
+                err.set("error", "Missing conversationId");
+                return err;
+            }
+            ConversationConsumption cons;
+            DustApiResult r = api.get_conversation_consumption(cid, cons);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            out.set("conversationId", cid);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            out.set("consumption", cons.to_json());
+            return out;
+        }
+
+        if (cmd == "get_credits_and_analytics") {
+            int days = static_cast<int>(req.get("days").as_int(30));
+            Json summary;
+            DustApiResult r = api.get_workspace_credits_and_analytics(days, summary);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                summary.set("seatTier", cfg.credit_seat_tier);
+                summary.set("monthlyBudget", cfg.credit_monthly_budget);
+                summary.set("remainingOverride", cfg.credit_remaining_override);
+            }
+            out.set("summary", std::move(summary));
+            return out;
+        }
+
+        if (cmd == "submit_feedback") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            std::string mid = req.get("messageId").as_string_or("");
+            std::string dir = req.get("thumbDirection").as_string_or("up");
+            std::string txt = req.get("feedbackContent").as_string_or("");
+            if (cid.empty() || mid.empty()) {
+                err.set("error", "Missing conversationId or messageId");
+                return err;
+            }
+            DustApiResult r = api.submit_message_feedback(cid, mid, dir, txt);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) out.set("error", r.error);
+            return out;
+        }
+
+        if (cmd == "delete_feedback") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            std::string mid = req.get("messageId").as_string_or("");
+            DustApiResult r = api.delete_message_feedback(cid, mid);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) out.set("error", r.error);
+            return out;
+        }
+
+        if (cmd == "get_conversation_feedbacks") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            Json fbs;
+            DustApiResult r = api.get_conversation_feedbacks(cid, fbs);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) out.set("error", r.error);
+            else out.set("feedbacks", std::move(fbs));
+            return out;
+        }
+
+        if (cmd == "edit_message") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            std::string mid = req.get("messageId").as_string_or("");
+            std::string content = req.get("content").as_string_or("");
+            std::string asid = req.get("agentSid").as_string_or(cfg.default_agent_id);
+            if (cid.empty() || mid.empty() || content.empty()) {
+                err.set("error", "Missing conversationId, messageId, or content");
+                return err;
+            }
+            Json resp_data;
+            DustApiResult r = api.edit_message(cid, mid, content, asid, resp_data);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) out.set("error", r.error);
+            else out.set("data", std::move(resp_data));
+            return out;
+        }
+
+        if (cmd == "rename_conversation") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            std::string title = req.get("title").as_string_or("");
+            if (cid.empty() || title.empty()) {
+                err.set("error", "Missing conversationId or title");
+                return err;
+            }
+            DustApiResult r = api.update_conversation_title(cid, title);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            out.set("title", title);
+            if (!r.ok) out.set("error", r.error);
+            return out;
+        }
+
+        if (cmd == "get_conversation_sharing") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            if (cid.empty()) {
+                err.set("error", "Missing conversationId");
+                return err;
+            }
+            Json sharing;
+            DustApiResult r = api.get_conversation_sharing(cid, sharing);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) out.set("error", r.error);
+            else out.set("sharing", std::move(sharing));
+            return out;
+        }
+
+        if (cmd == "update_conversation_sharing") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            Json changes = req.get("changes");
+            if (cid.empty() || !changes.is_array() || changes.empty()) {
+                err.set("error", "Missing conversationId or changes array");
+                return err;
+            }
+            DustApiResult r = api.update_conversation_sharing(cid, changes);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) out.set("error", r.error);
+            return out;
+        }
+
+        if (cmd == "search_workspace") {
+            std::string query = req.get("query").as_string_or("");
+            if (query.empty()) {
+                err.set("error", "Missing query");
+                return err;
+            }
+            std::vector<std::string> sp_ids;
+            if (req.get("spaceIds").is_array()) {
+                for (const auto& x : req.get("spaceIds").as_array()) {
+                    if (x.is_string() && !x.as_string().empty()) sp_ids.push_back(x.as_string());
+                }
+            }
+            Json results;
+            DustApiResult r = api.search_workspace_nodes(query, sp_ids, results);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) out.set("error", r.error);
+            else out.set("nodes", std::move(results));
+            return out;
+        }
+
+        if (cmd == "download_conversation_file") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            std::string fpath = req.get("filePath").as_string_or("");
+            if (cid.empty() || fpath.empty()) {
+                err.set("error", "Missing conversationId or filePath");
+                return err;
+            }
+            std::string content;
+            DustApiResult r = api.download_conversation_file(cid, fpath, content);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) {
+                out.set("error", r.error);
+                return out;
+            }
+            std::string save_rel = req.get("saveRelativePath").as_string_or("");
+            if (!save_rel.empty()) {
+                std::filesystem::path dest;
+                std::string perr;
+                if (tools.resolve_safe_path(save_rel, dest, perr)) {
+                    std::error_code ec;
+                    if (dest.has_parent_path()) std::filesystem::create_directories(dest.parent_path(), ec);
+                    std::ofstream ofs(dest, std::ios::binary | std::ios::trunc);
+                    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+                    out.set("savedPath", dest.string());
+                } else {
+                    out.set("saveError", perr);
+                }
+            }
+            out.set("size", static_cast<int64_t>(content.size()));
+            if (content.size() > 512u * 1024u) {
+                content.resize(512u * 1024u);
+                out.set("truncated", true);
+            }
+            out.set("content", content);
+            return out;
+        }
+
+        if (cmd == "get_mention_suggestions") {
+            std::string q = req.get("query").as_string_or("");
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            Json sugg;
+            DustApiResult r = api.get_mention_suggestions(q, cid, sugg);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) out.set("error", r.error);
+            else out.set("suggestions", std::move(sugg));
+            return out;
+        }
+
+        if (cmd == "list_triggers") {
+            Json trigs;
+            DustApiResult r = api.list_triggers(trigs);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("statusCode", r.status_code);
+            if (!r.ok) out.set("error", r.error);
+            else out.set("triggers", std::move(trigs));
+            return out;
+        }
+
+        if (cmd == "export_conversation") {
+            std::string cid = req.get("conversationId").as_string_or(session.conversation_id());
+            std::string fmt = req.get("format").as_string_or("markdown");
+            std::string dest_rel = req.get("destPath").as_string_or("");
+            if (cid.empty()) {
+                err.set("error", "Missing conversationId");
+                return err;
+            }
+            std::string title;
+            std::vector<ConversationMessageRecord> msgs;
+            DustApiResult r = api.get_conversation(cid, title, msgs);
+            if (!r.ok) {
+                err.set("error", r.error);
+                return err;
+            }
+            std::string exported;
+            if (fmt == "json") {
+                exported = r.data.dump(2);
+            } else {
+                std::ostringstream md;
+                md << "# " << title << "\n\n";
+                md << "- Conversation ID: `" << cid << "`\n\n---\n\n";
+                for (const auto& m : msgs) {
+                    md << "## " << (m.author_name.empty() ? m.type : m.author_name) << "\n\n";
+                    if (!m.chain_of_thought.empty()) {
+                        md << "<details><summary>Reasoning</summary>\n\n" << m.chain_of_thought << "\n\n</details>\n\n";
+                    }
+                    md << m.content << "\n\n";
+                }
+                exported = md.str();
+            }
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("title", title);
+            out.set("size", static_cast<int64_t>(exported.size()));
+            if (!dest_rel.empty()) {
+                std::filesystem::path dest;
+                std::string perr;
+                if (!tools.resolve_safe_path(dest_rel, dest, perr)) {
+                    out.set("ok", false);
+                    out.set("error", perr);
+                    return out;
+                }
+                std::error_code ec;
+                if (dest.has_parent_path()) std::filesystem::create_directories(dest.parent_path(), ec);
+                std::ofstream ofs(dest, std::ios::binary | std::ios::trunc);
+                ofs.write(exported.data(), static_cast<std::streamsize>(exported.size()));
+                out.set("savedPath", dest.string());
+            } else {
+                out.set("content", exported);
+            }
+            return out;
+        }
+
         err.set("error", "Unknown command: " + cmd);
         return err;
     }
@@ -1790,7 +2103,7 @@ struct DcHandle {
 extern "C" {
 
 DUSTCODE_API const char* dc_version(void) {
-    return "2.6.0";
+    return "3.0.0";
 }
 
 DUSTCODE_API DcHandle* dc_create(const char* config_path_utf8, const char* workdir_utf8) {

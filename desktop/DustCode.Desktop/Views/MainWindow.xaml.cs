@@ -38,15 +38,21 @@ public partial class MainWindow : Window
     private async void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         var mods = Keyboard.Modifiers;
-        if (e.Key == Key.Escape && _vm.IsStreaming)
+        if (e.Key == Key.Escape)
         {
-            e.Handled = true;
-            await _vm.CancelTurnAsync();
-            return;
+            if (_vm.IsCommandPaletteOpen) { e.Handled = true; _vm.IsCommandPaletteOpen = false; return; }
+            if (_vm.IsSharePanelOpen) { e.Handled = true; _vm.IsSharePanelOpen = false; return; }
+            if (_vm.IsStreaming) { e.Handled = true; await _vm.CancelTurnAsync(); return; }
         }
         if (mods == ModifierKeys.Control)
         {
-            if (e.Key == Key.N)
+            if (e.Key == Key.K)
+            {
+                e.Handled = true;
+                _vm.IsCommandPaletteOpen = !_vm.IsCommandPaletteOpen;
+                if (_vm.IsCommandPaletteOpen) Dispatcher.BeginInvoke(() => TxtPaletteFilter.Focus());
+            }
+            else if (e.Key == Key.N)
             {
                 e.Handled = true;
                 _vm.StartNewConversation();
@@ -77,7 +83,7 @@ public partial class MainWindow : Window
             else if (e.Key == Key.D)
             {
                 e.Handled = true;
-                WorkbenchTabs.SelectedIndex = 5;
+                WorkbenchTabs.SelectedIndex = 6;
                 await _vm.RefreshMcpDiagnosticsAsync();
             }
         }
@@ -499,5 +505,244 @@ public partial class MainWindow : Window
         {
             _vm.ApprovalMode = "suggest";
         }
+    }
+
+    private async void BtnSearchKnowledge_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.SearchWorkspaceAsync();
+    }
+
+    private async void TxtKnowledgeQuery_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            await _vm.SearchWorkspaceAsync();
+        }
+    }
+
+    private void LstKnowledge_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is ListBox lb && lb.SelectedItem is KnowledgeNodeItem node)
+        {
+            _vm.InsertKnowledgeReference(node);
+            TxtPrompt.Focus();
+        }
+    }
+
+    private async void BtnRefreshSkills_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RefreshSkillsAndTriggersAsync();
+    }
+
+    private void LstSkills_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is ListBox lb && lb.SelectedItem is WorkspaceSkillItem sk)
+        {
+            _vm.InsertSkillIntoPrompt(sk);
+            TxtPrompt.Focus();
+        }
+    }
+
+    private async void BtnOpenCreditsTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_vm.IsWorkbenchVisible)
+        {
+            _vm.IsWorkbenchVisible = true;
+            WorkbenchColumn.Width = new GridLength(390);
+        }
+        WorkbenchTabs.SelectedIndex = 3;
+        await _vm.RefreshConversationConsumptionAsync();
+        await _vm.RefreshCreditsAndAnalyticsAsync();
+    }
+
+    private void BtnOpenCreditsWeb_Click(object sender, RoutedEventArgs e) => _vm.OpenDustCreditsInBrowser();
+
+    private async void BtnSaveCreditBudget_Click(object sender, RoutedEventArgs e) => await _vm.SaveCreditBudgetAsync();
+
+    private async void BtnRefreshCredits_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RefreshConversationConsumptionAsync();
+        await _vm.RefreshCreditsAndAnalyticsAsync();
+    }
+
+    private void BtnOpenPalette_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.IsCommandPaletteOpen = true;
+        Dispatcher.BeginInvoke(() => TxtPaletteFilter.Focus());
+    }
+
+    private void BtnClosePalette_Click(object sender, RoutedEventArgs e) => _vm.IsCommandPaletteOpen = false;
+
+    private async void TxtPaletteFilter_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && _vm.FilteredPaletteCommands.Count > 0)
+        {
+            e.Handled = true;
+            await _vm.ExecutePaletteCommandAsync(_vm.FilteredPaletteCommands[0]);
+        }
+    }
+
+    private async void LstPalette_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (LstPalette.SelectedItem is CommandPaletteItem item)
+        {
+            await _vm.ExecutePaletteCommandAsync(item);
+        }
+    }
+
+    private async void BtnRenameConv_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_vm.ActiveConversationId))
+        {
+            _vm.StatusBarText = "Start or open a conversation before renaming.";
+            return;
+        }
+        string? next = PromptInputDialog("Rename Conversation", "Enter a new title for this Dust conversation:", _vm.ActiveConversationTitle);
+        if (!string.IsNullOrWhiteSpace(next))
+        {
+            await _vm.RenameConversationAsync(next);
+        }
+    }
+
+    private async void BtnToggleShare_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.IsSharePanelOpen = !_vm.IsSharePanelOpen;
+        if (_vm.IsSharePanelOpen) await _vm.RefreshSharingAsync();
+    }
+
+    private void BtnCloseShare_Click(object sender, RoutedEventArgs e) => _vm.IsSharePanelOpen = false;
+
+    private async void BtnAddShare_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.ShareConversationAsync(_vm.ShareTargetInput, _vm.ShareTargetIsGroup, "write");
+    }
+
+    private async void BtnRevokeShare_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is SharingEntryItem entry)
+        {
+            await _vm.RevokeSharingEntryAsync(entry);
+        }
+    }
+
+    private async void BtnBranchConv_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.BranchConversationFromAsync(null);
+        TxtPrompt.Focus();
+    }
+
+    private async void BtnBranchFromMsg_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is ChatMessageItem msg)
+        {
+            await _vm.BranchConversationFromAsync(msg);
+            TxtPrompt.Focus();
+        }
+    }
+
+    private async void BtnExportConv_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.ExportConversationAsync("markdown");
+        WorkbenchTabs.SelectedIndex = 0;
+    }
+
+    private async void BtnThumbUp_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is ChatMessageItem msg)
+        {
+            await _vm.SubmitMessageFeedbackAsync(msg, "up");
+        }
+    }
+
+    private async void BtnThumbDown_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is ChatMessageItem msg)
+        {
+            await _vm.SubmitMessageFeedbackAsync(msg, "down");
+        }
+    }
+
+    private async void BtnEditUserMsg_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is ChatMessageItem msg)
+        {
+            string? edited = PromptInputDialog("Edit Sent Message", "Edit message text and re-run on Dust.tt:", msg.Content);
+            if (!string.IsNullOrWhiteSpace(edited) && edited != msg.Content)
+            {
+                await _vm.EditUserMessageAsync(msg, edited);
+            }
+        }
+    }
+
+    private async void BtnOpenGeneratedFile_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is GeneratedFileItem gf)
+        {
+            await _vm.OpenGeneratedFileAsync(gf);
+            WorkbenchTabs.SelectedIndex = 0;
+        }
+    }
+
+    private void BtnQuickChip_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is string prompt)
+        {
+            _vm.PromptText = prompt;
+            TxtPrompt.Focus();
+            TxtPrompt.CaretIndex = prompt.Length;
+        }
+    }
+
+    private async void BtnSelectEditorTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is string path && !string.IsNullOrEmpty(path) && !path.StartsWith("[Dust]", StringComparison.Ordinal))
+        {
+            await _vm.OpenProjectFileAsync(path);
+        }
+    }
+
+    private void BtnCloseEditorTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is string path)
+        {
+            _vm.CloseEditorTab(path);
+        }
+    }
+
+    private string? PromptInputDialog(string title, string label, string initialValue)
+    {
+        var dlg = new Window
+        {
+            Title = title,
+            Width = 460,
+            Height = 200,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+            ResizeMode = ResizeMode.NoResize,
+            Background = (System.Windows.Media.Brush)FindResource("BgPanel"),
+            Foreground = (System.Windows.Media.Brush)FindResource("TextPrimary"),
+        };
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        panel.Children.Add(new TextBlock { Text = label, Margin = new Thickness(0, 0, 0, 8), FontSize = 12 });
+        var tb = new TextBox
+        {
+            Text = initialValue,
+            Style = (Style)FindResource("DarkTextBox"),
+            AcceptsReturn = false,
+            Margin = new Thickness(0, 0, 0, 12),
+        };
+        panel.Children.Add(tb);
+        var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var okBtn = new Button { Content = "OK", Style = (Style)FindResource("PrimaryButton"), Width = 80, Margin = new Thickness(0, 0, 8, 0), IsDefault = true };
+        var cancelBtn = new Button { Content = "Cancel", Style = (Style)FindResource("SecondaryButton"), Width = 80, IsCancel = true };
+        string? result = null;
+        okBtn.Click += (_, _) => { result = tb.Text; dlg.DialogResult = true; };
+        row.Children.Add(okBtn);
+        row.Children.Add(cancelBtn);
+        panel.Children.Add(row);
+        dlg.Content = panel;
+        dlg.Loaded += (_, _) => { tb.Focus(); tb.SelectAll(); };
+        return dlg.ShowDialog() == true ? result : null;
     }
 }

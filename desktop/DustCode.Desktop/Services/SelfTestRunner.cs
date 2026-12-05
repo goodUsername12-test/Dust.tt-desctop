@@ -47,7 +47,7 @@ public static class SelfTestRunner
         // 1. Verify bundled C++20 native DLL loads cleanly (even when dustcode.exe is copied alone to an empty folder!)
         string nativeVer = NativeBridge.GetVersion();
         Console.WriteLine($"Native C++20 Core version: {nativeVer}");
-        Check(nativeVer == "2.6.0", "Native C++20 core version == 2.6.0");
+        Check(nativeVer == "3.0.0", "Native C++20 core version == 3.0.0");
 
         // 2. Verify Dust model catalog completeness
         var models = DustModelCatalog.CreateDefaultModels();
@@ -275,6 +275,54 @@ public static class SelfTestRunner
                     payload = Encoding.UTF8.GetBytes("{\"success\":true}");
                     await ctx.Response.OutputStream.WriteAsync(payload);
                 }
+                else if (method == "GET" && path.EndsWith("/assistant/conversations/conv_win_1/consumption"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"billedCredits\":6.5,\"details\":{\"agentWorkCredits\":4.5,\"tools\":[{\"label\":\"GitHub\",\"internalMCPServerName\":\"github\",\"toolName\":\"list_issues\",\"callCount\":1,\"attributedCredits\":2.0,\"directCredits\":1.0,\"pending\":false}],\"models\":[{\"providerId\":\"anthropic\",\"modelId\":\"claude-sonnet-5-5\",\"displayName\":\"Claude Sonnet 5.5\",\"attributedCredits\":6.5}],\"agents\":[{\"agentId\":\"dust\",\"name\":\"Dust\",\"billedCredits\":6.5,\"agentWorkCredits\":4.5,\"tools\":[],\"models\":[]}]}}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/api/w/w_win/credits"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"remainingCredits\":7993.5,\"totalCredits\":8000,\"usedCredits\":6.5,\"seatType\":\"pro\"}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/analytics/export"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("[{\"name\":\"Dust\",\"messages\":5,\"credits\":6.5}]");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "POST" && path.Contains("/api/v1/w/w_win/search"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"nodes\":[{\"internalId\":\"n_win1\",\"title\":\"Runbook\",\"mimeType\":\"text/markdown\",\"dataSource\":{\"name\":\"Notion\"}}]}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/api/v1/w/w_win/skills"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"skills\":[{\"sId\":\"sk_1\",\"name\":\"Code Review\",\"description\":\"Review PRs\",\"availability\":\"workspace\"}]}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/api/v1/w/w_win/triggers"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"triggers\":[{\"sId\":\"tr_1\",\"name\":\"Nightly\",\"kind\":\"schedule\",\"status\":\"enabled\"}]}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "POST" && path.Contains("/messages/am_1/feedbacks"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"success\":true}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
+                else if (method == "GET" && path.Contains("/assistant/conversations/conv_win_1/sharing"))
+                {
+                    ctx.Response.ContentType = "application/json";
+                    payload = Encoding.UTF8.GetBytes("{\"sharing\":{\"owner\":{\"id\":\"u1\",\"email\":\"kling@test.dev\"},\"members\":[],\"groups\":[],\"keys\":[]}}");
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                }
                 else if (method == "GET" && path.Contains("/assistant/conversations/conv_win_1/messages/am_1/events"))
                 {
                     ctx.Response.ContentType = "text/event-stream";
@@ -427,6 +475,16 @@ public static class SelfTestRunner
             Check(rSbProbe.GetProperty("ok").GetBoolean() && rSbProbe.GetProperty("checks").GetArrayLength() >= 7, "Live Windows Fortress OS Sandbox self-test passed all kernel probes");
             var rAud = bridge.CallSync(new { cmd = "get_audit_log", limit = 50 });
             Check(rAud.GetProperty("ok").GetBoolean() && rAud.GetProperty("entries").GetArrayLength() >= 1, "get_audit_log returns security audit entries");
+            var rCons = bridge.CallSync(new { cmd = "get_conversation_consumption", conversationId = "conv_win_1" });
+            Check(rCons.GetProperty("ok").GetBoolean() && rCons.GetProperty("consumption").GetProperty("billedCredits").GetDouble() > 6.0, "get_conversation_consumption returns exact Dust billed credits");
+            var rCred = bridge.CallSync(new { cmd = "get_credits_and_analytics", days = 30 });
+            Check(rCred.GetProperty("ok").GetBoolean() && rCred.GetProperty("summary").GetProperty("hasLiveBalance").GetBoolean(), "get_credits_and_analytics returns live credits & workspace analytics");
+            var rSearch = bridge.CallSync(new { cmd = "search_workspace", query = "Runbook" });
+            Check(rSearch.GetProperty("ok").GetBoolean() && rSearch.GetProperty("nodes").GetArrayLength() == 1, "search_workspace searches Dust knowledge nodes");
+            var rFb = bridge.CallSync(new { cmd = "submit_feedback", conversationId = "conv_win_1", messageId = "am_1", thumbDirection = "up" });
+            Check(rFb.GetProperty("ok").GetBoolean(), "submit_feedback posts thumbs-up feedback");
+            var rSh = bridge.CallSync(new { cmd = "get_conversation_sharing", conversationId = "conv_win_1" });
+            Check(rSh.GetProperty("ok").GetBoolean(), "get_conversation_sharing fetches conversation sharing");
             var rRevAcl = bridge.CallSync(new { cmd = "revoke_sandbox_acls" });
             Check(rRevAcl.GetProperty("ok").GetBoolean(), "revoke_sandbox_acls succeeds");
 

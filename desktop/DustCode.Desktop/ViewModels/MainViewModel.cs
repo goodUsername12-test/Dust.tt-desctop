@@ -109,6 +109,56 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<ProjectInstructionItem> ProjectInstructionFiles { get; } = new();
     public ObservableCollection<TodoPlanItem> PlanTodos { get; } = new();
     public ObservableCollection<BackgroundJobItem> BackgroundJobs { get; } = new();
+    public ObservableCollection<string> OpenEditorTabs { get; } = new();
+    public ObservableCollection<WorkspaceSkillItem> WorkspaceSkills { get; } = new();
+    public ObservableCollection<WorkspaceTriggerItem> WorkspaceTriggers { get; } = new();
+    public ObservableCollection<KnowledgeNodeItem> KnowledgeResults { get; } = new();
+    public ObservableCollection<SharingEntryItem> SharingEntries { get; } = new();
+    public ObservableCollection<ConsumptionModelRow> ConsumptionModels { get; } = new();
+    public ObservableCollection<ConsumptionToolRow> ConsumptionTools { get; } = new();
+    public ObservableCollection<ConsumptionAgentRow> ConsumptionAgents { get; } = new();
+    public ObservableCollection<AnalyticsUsageRow> TopAnalyticsAgents { get; } = new();
+    public ObservableCollection<AnalyticsUsageRow> TopAnalyticsUsers { get; } = new();
+    public ObservableCollection<CreditSeatOption> CreditSeatOptions { get; } = new()
+    {
+        new CreditSeatOption { Value = "", Label = "Not set (API only)", DefaultBudget = 0 },
+        new CreditSeatOption { Value = "free", Label = "Free Seat (500 cr)", DefaultBudget = 500 },
+        new CreditSeatOption { Value = "pro", Label = "Pro Seat (8,000 cr/mo)", DefaultBudget = 8000 },
+        new CreditSeatOption { Value = "max", Label = "Max Seat (40,000 cr/mo)", DefaultBudget = 40000 },
+        new CreditSeatOption { Value = "custom", Label = "Custom Credit Budget", DefaultBudget = 10000 },
+    };
+    public ObservableCollection<CommandPaletteItem> FilteredPaletteCommands { get; } = new();
+    private readonly List<CommandPaletteItem> _allPaletteCommands = new();
+
+    private double _conversationBilledCredits;
+    private double _conversationAgentWorkCredits;
+    private double _conversationToolCredits;
+    private double _sessionCreditsAccumulated;
+    private double _apiRemainingCredits = -1;
+    private double _apiTotalCredits = -1;
+    private double _creditMonthlyBudget;
+    private double _creditRemainingOverride = -1;
+    private string _creditBudgetInput = "";
+    private string _creditRemainingInput = "";
+    private CreditSeatOption? _selectedCreditSeat;
+    private string _creditsBalanceNote = "Refresh credits to query Dust.tt billing & workspace analytics.";
+    private string _workspaceAnalyticsNote = "";
+    private double _workspace30dCredits;
+    private long _sessionPromptTokensEst;
+    private long _sessionOutputTokensEst;
+    private long _sessionReasoningTokensEst;
+    private long _turnPromptTokensEst;
+    private long _turnOutputTokensEst;
+    private long _turnReasoningTokensEst;
+
+    private string _knowledgeSearchQuery = "";
+    private string _knowledgeStatusText = "Search Dust workspace data sources, Notion, Drive, Slack, GitHub & Pods.";
+    private bool _isSharePanelOpen;
+    private string _sharingSummary = "Open a conversation to inspect sharing.";
+    private string _shareTargetInput = "";
+    private bool _shareTargetIsGroup;
+    private bool _isCommandPaletteOpen;
+    private string _commandPaletteFilter = "";
 
     public List<string> ApprovalModes { get; } = new() { "read-only", "suggest", "auto-edit", "full-auto", "unrestricted-auto" };
     public List<AccessScopeOption> AccessScopes { get; } = new()
@@ -259,6 +309,149 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public bool IsUnrestrictedAuto => string.Equals(_approvalMode, "unrestricted-auto", StringComparison.OrdinalIgnoreCase);
 
+    public string AutonomyBadgeText => _approvalMode switch
+    {
+        "unrestricted-auto" => "ZERO-PROMPT AUTO",
+        "full-auto" => "FULL AUTO",
+        "auto-edit" => "AUTO-EDIT",
+        "read-only" => "PLAN / READ-ONLY",
+        _ => "SUGGEST",
+    };
+
+    public double ConversationBilledCredits
+    {
+        get => _conversationBilledCredits;
+        private set { if (SetProperty(ref _conversationBilledCredits, value)) NotifyCreditComputed(); }
+    }
+    public double ConversationAgentWorkCredits { get => _conversationAgentWorkCredits; private set => SetProperty(ref _conversationAgentWorkCredits, value); }
+    public double ConversationToolCredits { get => _conversationToolCredits; private set => SetProperty(ref _conversationToolCredits, value); }
+    public double Workspace30dCredits { get => _workspace30dCredits; private set => SetProperty(ref _workspace30dCredits, value); }
+    public string CreditsBalanceNote { get => _creditsBalanceNote; private set => SetProperty(ref _creditsBalanceNote, value); }
+    public string WorkspaceAnalyticsNote { get => _workspaceAnalyticsNote; private set => SetProperty(ref _workspaceAnalyticsNote, value); }
+
+    public long SessionPromptTokensEst { get => _sessionPromptTokensEst; private set { if (SetProperty(ref _sessionPromptTokensEst, value)) NotifyCreditComputed(); } }
+    public long SessionOutputTokensEst { get => _sessionOutputTokensEst; private set { if (SetProperty(ref _sessionOutputTokensEst, value)) NotifyCreditComputed(); } }
+    public long SessionReasoningTokensEst { get => _sessionReasoningTokensEst; private set { if (SetProperty(ref _sessionReasoningTokensEst, value)) NotifyCreditComputed(); } }
+    public long SessionTotalTokensEst => _sessionPromptTokensEst + _sessionOutputTokensEst + _sessionReasoningTokensEst;
+
+    public CreditSeatOption? SelectedCreditSeat
+    {
+        get => _selectedCreditSeat;
+        set
+        {
+            if (SetProperty(ref _selectedCreditSeat, value) && value != null && !_suppressSelectionSideEffects)
+            {
+                if (value.DefaultBudget > 0 && value.Value != "custom")
+                {
+                    _creditMonthlyBudget = value.DefaultBudget;
+                    CreditBudgetInput = value.DefaultBudget.ToString("0");
+                }
+                NotifyCreditComputed();
+            }
+        }
+    }
+
+    public string CreditBudgetInput { get => _creditBudgetInput; set => SetProperty(ref _creditBudgetInput, value); }
+    public string CreditRemainingInput { get => _creditRemainingInput; set => SetProperty(ref _creditRemainingInput, value); }
+
+    public double EffectiveBudgetCredits =>
+        _apiTotalCredits > 0 ? _apiTotalCredits : (_creditMonthlyBudget > 0 ? _creditMonthlyBudget : (_selectedCreditSeat?.DefaultBudget ?? 0));
+
+    public double EffectiveRemainingCredits
+    {
+        get
+        {
+            if (_apiRemainingCredits >= 0) return Math.Max(0, _apiRemainingCredits);
+            if (_creditRemainingOverride >= 0) return Math.Max(0, _creditRemainingOverride - _sessionCreditsAccumulated);
+            double bud = EffectiveBudgetCredits;
+            if (bud > 0) return Math.Max(0, bud - Math.Max(_conversationBilledCredits, _sessionCreditsAccumulated));
+            return -1;
+        }
+    }
+
+    public double CreditsRemainingPercent
+    {
+        get
+        {
+            double bud = EffectiveBudgetCredits;
+            double rem = EffectiveRemainingCredits;
+            if (bud <= 0 || rem < 0) return 0;
+            return Math.Clamp((rem / bud) * 100.0, 0.0, 100.0);
+        }
+    }
+
+    public double Checkpoint600Percent => Math.Clamp((_conversationBilledCredits / 600.0) * 100.0, 0.0, 100.0);
+
+    public string CreditsRemainingDisplay
+    {
+        get
+        {
+            double rem = EffectiveRemainingCredits;
+            double bud = EffectiveBudgetCredits;
+            if (rem < 0) return "Set seat budget or open dust.tt";
+            string src = _apiRemainingCredits >= 0 ? "live" : (_creditRemainingOverride >= 0 ? "synced" : "est");
+            return bud > 0 ? $"{rem:N1} / {bud:N0} cr left ({src})" : $"{rem:N1} cr left ({src})";
+        }
+    }
+
+    public string CreditsHudText
+    {
+        get
+        {
+            string tokStr = SessionTotalTokensEst >= 1000
+                ? $"~{SessionTotalTokensEst / 1000.0:F1}k tok"
+                : $"~{SessionTotalTokensEst} tok";
+            double rem = EffectiveRemainingCredits;
+            string leftPart = rem >= 0 ? $"  |  Left: {rem:N0} cr" : "";
+            return $"Credits: {_conversationBilledCredits:F2} cr  |  {tokStr}{leftPart}";
+        }
+    }
+
+    public string TokenBreakdownText =>
+        $"Prompt: ~{_sessionPromptTokensEst:N0}   |   Output: ~{_sessionOutputTokensEst:N0}   |   Thinking: ~{_sessionReasoningTokensEst:N0}   |   Total: ~{SessionTotalTokensEst:N0} tok (local ~chars/4 est; Dust v1 consumption API reports exact billed credits)";
+
+    public string KnowledgeSearchQuery { get => _knowledgeSearchQuery; set => SetProperty(ref _knowledgeSearchQuery, value); }
+    public string KnowledgeStatusText { get => _knowledgeStatusText; private set => SetProperty(ref _knowledgeStatusText, value); }
+
+    public bool IsSharePanelOpen { get => _isSharePanelOpen; set => SetProperty(ref _isSharePanelOpen, value); }
+    public string SharingSummary { get => _sharingSummary; private set => SetProperty(ref _sharingSummary, value); }
+    public string ShareTargetInput { get => _shareTargetInput; set => SetProperty(ref _shareTargetInput, value); }
+    public bool ShareTargetIsGroup { get => _shareTargetIsGroup; set => SetProperty(ref _shareTargetIsGroup, value); }
+
+    public bool IsCommandPaletteOpen
+    {
+        get => _isCommandPaletteOpen;
+        set
+        {
+            if (SetProperty(ref _isCommandPaletteOpen, value) && value)
+            {
+                CommandPaletteFilter = "";
+                RefreshPaletteFilter();
+            }
+        }
+    }
+
+    public string CommandPaletteFilter
+    {
+        get => _commandPaletteFilter;
+        set
+        {
+            if (SetProperty(ref _commandPaletteFilter, value)) RefreshPaletteFilter();
+        }
+    }
+
+    private void NotifyCreditComputed()
+    {
+        RaisePropertyChanged(nameof(SessionTotalTokensEst));
+        RaisePropertyChanged(nameof(EffectiveBudgetCredits));
+        RaisePropertyChanged(nameof(EffectiveRemainingCredits));
+        RaisePropertyChanged(nameof(CreditsRemainingPercent));
+        RaisePropertyChanged(nameof(Checkpoint600Percent));
+        RaisePropertyChanged(nameof(CreditsRemainingDisplay));
+        RaisePropertyChanged(nameof(CreditsHudText));
+        RaisePropertyChanged(nameof(TokenBreakdownText));
+    }
+
     public string ApprovalMode
     {
         get => _approvalMode;
@@ -267,6 +460,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _approvalMode, value))
             {
                 RaisePropertyChanged(nameof(IsUnrestrictedAuto));
+                RaisePropertyChanged(nameof(AutonomyBadgeText));
                 if (!_suppressSelectionSideEffects)
                 {
                     _ = _bridge.CallAsync(new { cmd = "set_approval_mode", mode = value });
@@ -395,7 +589,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public async Task InitializeAsync()
     {
-        AppendLog($"DustCode Desktop 2.6.0 initialized (C++20 Core {NativeBridge.GetVersion()})");
+        InitCommandPalette();
+        AppendLog($"DustCode Desktop 3.0.0 Studio initialized (C++20 Core {NativeBridge.GetVersion()})");
         await RefreshFromConfigAsync();
         await RefreshProjectTreeAsync();
     }
@@ -445,6 +640,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             AutoLoadProjectInstructions = GetBool(cfg, "autoLoadProjectInstructions", true);
             RedactSecrets = GetBool(cfg, "redactSecrets", true);
             ProtectGitInternals = GetBool(cfg, "protectGitInternals", true);
+            string seatTier = GetStr(cfg, "creditSeatTier");
+            _creditMonthlyBudget = GetDouble(cfg, "creditMonthlyBudget", 0);
+            _creditRemainingOverride = GetDouble(cfg, "creditRemainingOverride", -1);
+            SelectedCreditSeat = CreditSeatOptions.FirstOrDefault(o => o.Value == seatTier) ?? CreditSeatOptions[0];
+            CreditBudgetInput = _creditMonthlyBudget > 0 ? _creditMonthlyBudget.ToString("0") : "";
+            CreditRemainingInput = _creditRemainingOverride >= 0 ? _creditRemainingOverride.ToString("0.##") : "";
+            NotifyCreditComputed();
             PopulateProjectInstructionFiles(cfg);
 
             if (cfg.TryGetProperty("githubAutomation", out var ghObj) && ghObj.ValueKind == JsonValueKind.Object)
@@ -744,6 +946,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             await LoadPodDetailsAsync(_selectedPod);
         }
+        _ = RefreshSkillsAndTriggersAsync();
+        _ = RefreshCreditsAndAnalyticsAsync();
         StatusBarText = $"Connected to {SelectedWorkspace?.Name ?? activeWsId} ({Agents.Count} agents, {Pods.Count} Pods, {WorkspaceTools.Count} tool servers)";
     }
 
@@ -824,8 +1028,23 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     Role = mtype == "user_message" ? "user" : (mtype == "agent_message" ? "assistant" : "system"),
                     Author = GetStr(m, "authorName", mtype == "user_message" ? "You" : "Dust"),
                     Content = GetStr(m, "content"),
+                    Thoughts = GetStr(m, "chainOfThought"),
                     IsStreaming = false,
                 };
+                if (m.TryGetProperty("generatedFiles", out var gfArr) && gfArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var gf in gfArr.EnumerateArray())
+                    {
+                        msgItem.GeneratedFiles.Add(new GeneratedFileItem
+                        {
+                            FileId = GetStr(gf, "fileId"),
+                            FilePath = GetStr(gf, "filePath"),
+                            Title = GetStr(gf, "title"),
+                            ContentType = GetStr(gf, "contentType"),
+                        });
+                    }
+                    msgItem.NotifyFilesChanged();
+                }
                 if (m.TryGetProperty("tools", out var tArr) && tArr.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var t in tArr.EnumerateArray())
@@ -843,6 +1062,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
         }
         StatusBarText = $"Resumed conversation: {ActiveConversationTitle}";
+        _ = RefreshConversationConsumptionAsync();
         MessagesUpdated?.Invoke();
     }
 
@@ -920,6 +1140,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }).ToArray();
         PendingAttachments.Clear();
 
+        _turnPromptTokensEst = Math.Max(1, text.Length / 4);
+        _turnOutputTokensEst = 0;
+        _turnReasoningTokensEst = 0;
+        SessionPromptTokensEst += _turnPromptTokensEst;
         IsStreaming = true;
         StatusBarText = $"Streaming from @{SelectedAgent?.Name ?? "Dust"} ({modelBadge})...";
 
@@ -1013,8 +1237,54 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 await RefreshProjectTreeAsync();
                 AddSystemNotice("Refreshed workspace agents, spaces, tools, conversations, and project files.");
                 return true;
+            case "/unrestricted":
+            case "/yolo":
+                ApprovalMode = "unrestricted-auto";
+                AddSystemNotice("UNRESTRICTED AUTO enabled (zero approval prompts across local & workspace tools).");
+                return true;
+            case "/credits":
+                await RefreshConversationConsumptionAsync();
+                await RefreshCreditsAndAnalyticsAsync();
+                AddSystemNotice($"{CreditsHudText} | {CreditsBalanceNote}");
+                return true;
+            case "/rename":
+                if (!string.IsNullOrWhiteSpace(arg))
+                {
+                    await RenameConversationAsync(arg);
+                }
+                else
+                {
+                    AddSystemNotice("Usage: /rename <New Conversation Title>");
+                }
+                return true;
+            case "/branch":
+                await BranchConversationFromAsync(null);
+                return true;
+            case "/export":
+                await ExportConversationAsync(arg.Equals("json", StringComparison.OrdinalIgnoreCase) ? "json" : "markdown");
+                return true;
+            case "/search":
+                if (!string.IsNullOrWhiteSpace(arg))
+                {
+                    KnowledgeSearchQuery = arg;
+                    await SearchWorkspaceAsync();
+                    AddSystemNotice(KnowledgeStatusText);
+                }
+                else
+                {
+                    AddSystemNotice("Usage: /search <query across Dust workspace knowledge>");
+                }
+                return true;
+            case "/share":
+                IsSharePanelOpen = true;
+                await RefreshSharingAsync();
+                return true;
+            case "/skills":
+                await RefreshSkillsAndTriggersAsync();
+                AddSystemNotice($"Loaded {WorkspaceSkills.Count} workspace skill(s) and {WorkspaceTriggers.Count} trigger(s).");
+                return true;
             case "/status":
-                AddSystemNotice($"Workspace: {SelectedWorkspace?.Name ?? "none"} | Auth: {AuthModeLabel} | Agent: @{SelectedAgent?.Name ?? "Dust"} | Model: {SelectedModel?.DisplayName ?? "Default"} | {McpStatusText} | Folder: {ProjectRoot}");
+                AddSystemNotice($"Workspace: {SelectedWorkspace?.Name ?? "none"} | Auth: {AuthModeLabel} | Agent: @{SelectedAgent?.Name ?? "Dust"} | Model: {SelectedModel?.DisplayName ?? "Default"} | {CreditsHudText} | {McpStatusText} | Folder: {ProjectRoot}");
                 return true;
             default:
                 return false;
@@ -1654,6 +1924,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
         SelectedFilePath = relativePath;
+        if (!OpenEditorTabs.Contains(relativePath)) OpenEditorTabs.Insert(0, relativePath);
         _editorContent = GetStr(res, "content");
         RaisePropertyChanged(nameof(EditorContent));
         EditorDirty = false;
@@ -1919,8 +2190,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             case "token":
                 if (_activeAssistantMsg != null)
                 {
+                    string chunk = GetStr(ev, "text");
                     _activeAssistantMsg.StatusText = "";
-                    _activeAssistantMsg.Content += GetStr(ev, "text");
+                    _activeAssistantMsg.Content += chunk;
+                    long dt = Math.Max(1, (chunk.Length + 2) / 4);
+                    _turnOutputTokensEst += dt;
+                    SessionOutputTokensEst += dt;
                     MessagesUpdated?.Invoke();
                 }
                 break;
@@ -1928,7 +2203,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             case "thought":
                 if (_activeAssistantMsg != null)
                 {
-                    _activeAssistantMsg.Thoughts += GetStr(ev, "text");
+                    string chunk = GetStr(ev, "text");
+                    _activeAssistantMsg.Thoughts += chunk;
+                    long dt = Math.Max(1, (chunk.Length + 2) / 4);
+                    _turnReasoningTokensEst += dt;
+                    SessionReasoningTokensEst += dt;
                 }
                 break;
 
@@ -2139,9 +2418,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                         _activeAssistantMsg.Content += "\n\n[Generation cancelled]";
                     }
                 }
+                if (_activeAssistantMsg != null)
+                {
+                    long turnTot = _turnPromptTokensEst + _turnOutputTokensEst + _turnReasoningTokensEst;
+                    _activeAssistantMsg.TokenSummary = $"~{turnTot:N0} tok (in ~{_turnPromptTokensEst} / out ~{_turnOutputTokensEst}" +
+                                                       (_turnReasoningTokensEst > 0 ? $" / think ~{_turnReasoningTokensEst})" : ")");
+                }
                 StatusBarText = ok ? "Ready" : (cancelled ? "Cancelled" : "Error: " + errMsg);
                 MessagesUpdated?.Invoke();
                 _ = RefreshConversationsListOnlyAsync();
+                _ = RefreshConversationConsumptionAsync();
                 break;
             }
         }
@@ -2186,6 +2472,605 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             LogsText += entry;
         }
         RaisePropertyChanged(nameof(FilteredLogsText));
+    }
+
+    private void InitCommandPalette()
+    {
+        _allPaletteCommands.Clear();
+        _allPaletteCommands.AddRange(new[]
+        {
+            new CommandPaletteItem { CommandId = "unrestricted", Title = "Toggle Unrestricted Auto (Zero Prompts)", Subtitle = "Auto-execute local files, commands, Git, and Dust workspace tools without prompts", Shortcut = "/yolo" },
+            new CommandPaletteItem { CommandId = "credits", Title = "Refresh Credits, Token Usage & Analytics", Subtitle = "Fetch exact Dust.tt conversation consumption & workspace analytics", Shortcut = "/credits" },
+            new CommandPaletteItem { CommandId = "open_credits_web", Title = "Open Dust.tt Credits & Billing in Browser", Subtitle = "Inspect personal seat balance & top-ups on dust.tt", Shortcut = "Web" },
+            new CommandPaletteItem { CommandId = "sandbox_selftest", Title = "Run Live OS Sandbox Self-Test", Subtitle = "Verify AppContainer / Landlock / Seccomp-BPF kernel isolation", Shortcut = "Shield" },
+            new CommandPaletteItem { CommandId = "branch", Title = "Branch Conversation", Subtitle = "Start a new conversation seeded with context summary from this chat", Shortcut = "/branch" },
+            new CommandPaletteItem { CommandId = "share", Title = "Manage Conversation Sharing", Subtitle = "View & edit members/groups with access to this Dust conversation", Shortcut = "/share" },
+            new CommandPaletteItem { CommandId = "export_md", Title = "Export Conversation to Markdown", Subtitle = "Save full conversation + reasoning to your project folder", Shortcut = "/export" },
+            new CommandPaletteItem { CommandId = "new_chat", Title = "New Conversation", Subtitle = "Start a fresh Dust conversation", Shortcut = "Ctrl+N" },
+            new CommandPaletteItem { CommandId = "git_diff", Title = "Refresh Live Git Diff", Subtitle = "Inspect current workspace git diff in Workbench -> Diffs", Shortcut = "Git" },
+            new CommandPaletteItem { CommandId = "mcp_diag", Title = "Inspect Local MCP Diagnostics", Subtitle = "View live Client-Side MCP handshake, SSE & tool call metrics", Shortcut = "Ctrl+Shift+D" },
+            new CommandPaletteItem { CommandId = "refresh_all", Title = "Refresh Workspace, Pods, Skills & Files", Subtitle = "Reload agents, Pods, tools, skills, triggers, and local files", Shortcut = "/refresh" },
+        });
+        RefreshPaletteFilter();
+    }
+
+    private void RefreshPaletteFilter()
+    {
+        FilteredPaletteCommands.Clear();
+        string q = _commandPaletteFilter.Trim();
+        foreach (var item in _allPaletteCommands)
+        {
+            if (string.IsNullOrEmpty(q) ||
+                item.Title.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                item.Subtitle.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                item.Shortcut.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                FilteredPaletteCommands.Add(item);
+            }
+        }
+    }
+
+    public async Task ExecutePaletteCommandAsync(CommandPaletteItem? item)
+    {
+        if (item == null) return;
+        IsCommandPaletteOpen = false;
+        switch (item.CommandId)
+        {
+            case "unrestricted":
+                ApprovalMode = IsUnrestrictedAuto ? "suggest" : "unrestricted-auto";
+                break;
+            case "credits":
+                await RefreshConversationConsumptionAsync();
+                await RefreshCreditsAndAnalyticsAsync();
+                break;
+            case "open_credits_web":
+                OpenDustCreditsInBrowser();
+                break;
+            case "sandbox_selftest":
+                await RunSandboxSelfTestAsync();
+                break;
+            case "branch":
+                await BranchConversationFromAsync(null);
+                break;
+            case "share":
+                IsSharePanelOpen = true;
+                await RefreshSharingAsync();
+                break;
+            case "export_md":
+                await ExportConversationAsync("markdown");
+                break;
+            case "new_chat":
+                StartNewConversation();
+                break;
+            case "git_diff":
+                await RefreshGitDiffAsync();
+                break;
+            case "mcp_diag":
+                await RefreshMcpDiagnosticsAsync();
+                break;
+            case "refresh_all":
+                await LoadWorkspaceDataAsync();
+                await RefreshProjectTreeAsync();
+                break;
+        }
+    }
+
+    public void CloseEditorTab(string path)
+    {
+        OpenEditorTabs.Remove(path);
+        if (SelectedFilePath == path)
+        {
+            SelectedFilePath = OpenEditorTabs.FirstOrDefault() ?? "";
+            if (!string.IsNullOrEmpty(SelectedFilePath))
+            {
+                _ = OpenProjectFileAsync(SelectedFilePath);
+            }
+            else
+            {
+                _editorContent = "";
+                RaisePropertyChanged(nameof(EditorContent));
+                EditorDirty = false;
+            }
+        }
+    }
+
+    public async Task RefreshConversationConsumptionAsync()
+    {
+        if (!IsAuthenticated || string.IsNullOrEmpty(ActiveConversationId)) return;
+        JsonElement res = await _bridge.CallAsync(new { cmd = "get_conversation_consumption", conversationId = ActiveConversationId });
+        if (!GetBool(res, "ok") || !res.TryGetProperty("consumption", out var cons)) return;
+
+        double prev = _conversationBilledCredits;
+        double billed = GetDouble(cons, "billedCredits", 0);
+        if (billed > prev) _sessionCreditsAccumulated += (billed - prev);
+        ConversationBilledCredits = billed;
+        ConversationAgentWorkCredits = GetDouble(cons, "agentWorkCredits", 0);
+
+        ConsumptionModels.Clear();
+        if (cons.TryGetProperty("models", out var mArr) && mArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var m in mArr.EnumerateArray())
+            {
+                ConsumptionModels.Add(new ConsumptionModelRow
+                {
+                    DisplayName = GetStr(m, "displayName", GetStr(m, "modelId")),
+                    ProviderId = GetStr(m, "providerId"),
+                    AttributedCredits = GetDouble(m, "attributedCredits", 0),
+                });
+            }
+        }
+
+        double toolSum = 0;
+        ConsumptionTools.Clear();
+        if (cons.TryGetProperty("tools", out var tArr) && tArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var t in tArr.EnumerateArray())
+            {
+                double ac = GetDouble(t, "attributedCredits", 0);
+                toolSum += ac;
+                ConsumptionTools.Add(new ConsumptionToolRow
+                {
+                    Label = GetStr(t, "label", GetStr(t, "toolName", "tool")),
+                    ToolName = GetStr(t, "toolName"),
+                    CallCount = GetLong(t, "callCount", 0),
+                    AttributedCredits = ac,
+                    DirectCredits = GetDouble(t, "directCredits", 0),
+                });
+            }
+        }
+        ConversationToolCredits = toolSum;
+
+        ConsumptionAgents.Clear();
+        if (cons.TryGetProperty("agents", out var aArr) && aArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in aArr.EnumerateArray())
+            {
+                ConsumptionAgents.Add(new ConsumptionAgentRow
+                {
+                    Name = GetStr(a, "name", GetStr(a, "agentId")),
+                    BilledCredits = GetDouble(a, "billedCredits", 0),
+                    AgentWorkCredits = GetDouble(a, "agentWorkCredits", 0),
+                });
+            }
+        }
+        NotifyCreditComputed();
+    }
+
+    public async Task RefreshCreditsAndAnalyticsAsync(int days = 30)
+    {
+        if (!IsAuthenticated) return;
+        JsonElement res = await _bridge.CallAsync(new { cmd = "get_credits_and_analytics", days });
+        if (!GetBool(res, "ok") || !res.TryGetProperty("summary", out var sum)) return;
+
+        if (GetBool(sum, "hasLiveBalance"))
+        {
+            _apiRemainingCredits = GetDouble(sum, "apiRemainingCredits", -1);
+            _apiTotalCredits = GetDouble(sum, "apiTotalCredits", -1);
+        }
+        else
+        {
+            _apiRemainingCredits = -1;
+            _apiTotalCredits = -1;
+        }
+        CreditsBalanceNote = GetStr(sum, "balanceNote");
+        WorkspaceAnalyticsNote = GetStr(sum, "analyticsNote");
+        Workspace30dCredits = GetDouble(sum, "workspaceTotalCredits", 0);
+
+        TopAnalyticsAgents.Clear();
+        if (sum.TryGetProperty("topAgents", out var aArr) && aArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in aArr.EnumerateArray())
+            {
+                TopAnalyticsAgents.Add(new AnalyticsUsageRow
+                {
+                    Name = GetStr(a, "name"),
+                    Messages = GetLong(a, "messages", 0),
+                    Credits = GetDouble(a, "credits", 0),
+                });
+            }
+        }
+
+        TopAnalyticsUsers.Clear();
+        if (sum.TryGetProperty("topUsers", out var uArr) && uArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var u in uArr.EnumerateArray())
+            {
+                TopAnalyticsUsers.Add(new AnalyticsUsageRow
+                {
+                    Name = GetStr(u, "name", GetStr(u, "email")),
+                    Messages = GetLong(u, "messages", 0),
+                    Credits = GetDouble(u, "credits", 0),
+                });
+            }
+        }
+        NotifyCreditComputed();
+    }
+
+    public async Task SaveCreditBudgetAsync()
+    {
+        double bud = 0;
+        double.TryParse(CreditBudgetInput.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out bud);
+        if (bud <= 0 && SelectedCreditSeat != null && SelectedCreditSeat.DefaultBudget > 0)
+        {
+            bud = SelectedCreditSeat.DefaultBudget;
+        }
+        double rem = -1;
+        if (!string.IsNullOrWhiteSpace(CreditRemainingInput) &&
+            double.TryParse(CreditRemainingInput.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedRem) &&
+            parsedRem >= 0)
+        {
+            rem = parsedRem;
+            _sessionCreditsAccumulated = 0;
+        }
+        _creditMonthlyBudget = bud;
+        _creditRemainingOverride = rem;
+        await _bridge.CallAsync(new
+        {
+            cmd = "set_credit_budget",
+            seatTier = SelectedCreditSeat?.Value ?? "",
+            monthlyBudget = bud,
+            remainingOverride = rem,
+        });
+        NotifyCreditComputed();
+        StatusBarText = $"Saved credit budget tracker ({CreditsRemainingDisplay}).";
+    }
+
+    public void OpenDustCreditsInBrowser()
+    {
+        try
+        {
+            string ws = SelectedWorkspace?.SId ?? "";
+            string url = string.IsNullOrEmpty(ws) ? ApiBaseUrl : $"{ApiBaseUrl}/w/{ws}/members";
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    public async Task SubmitMessageFeedbackAsync(ChatMessageItem msg, string direction)
+    {
+        if (string.IsNullOrEmpty(ActiveConversationId) || string.IsNullOrEmpty(msg.MessageId)) return;
+        if (msg.FeedbackThumb == direction)
+        {
+            JsonElement del = await _bridge.CallAsync(new { cmd = "delete_feedback", conversationId = ActiveConversationId, messageId = msg.MessageId });
+            if (GetBool(del, "ok"))
+            {
+                msg.FeedbackThumb = "";
+                StatusBarText = "Feedback removed.";
+            }
+            return;
+        }
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "submit_feedback",
+            conversationId = ActiveConversationId,
+            messageId = msg.MessageId,
+            thumbDirection = direction,
+        });
+        if (GetBool(res, "ok"))
+        {
+            msg.FeedbackThumb = direction;
+            StatusBarText = direction == "up" ? "Sent thumbs-up feedback to Dust.tt." : "Sent thumbs-down feedback to Dust.tt.";
+        }
+        else
+        {
+            StatusBarText = "Feedback failed: " + GetStr(res, "error");
+        }
+    }
+
+    public async Task EditUserMessageAsync(ChatMessageItem msg, string newContent)
+    {
+        if (string.IsNullOrEmpty(ActiveConversationId) || string.IsNullOrEmpty(msg.MessageId) || string.IsNullOrWhiteSpace(newContent)) return;
+        StatusBarText = "Editing message on Dust.tt...";
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "edit_message",
+            conversationId = ActiveConversationId,
+            messageId = msg.MessageId,
+            content = newContent.Trim(),
+            agentSid = SelectedAgent?.SId ?? "dust",
+        });
+        if (GetBool(res, "ok"))
+        {
+            msg.Content = newContent.Trim();
+            StatusBarText = "Message edited on Dust.tt. Reloading conversation...";
+            await LoadConversationAsync(new ConversationItem { SId = ActiveConversationId, Title = ActiveConversationTitle });
+        }
+        else
+        {
+            StatusBarText = "Edit message failed: " + GetStr(res, "error");
+        }
+    }
+
+    public async Task RenameConversationAsync(string newTitle)
+    {
+        if (string.IsNullOrEmpty(ActiveConversationId) || string.IsNullOrWhiteSpace(newTitle)) return;
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "rename_conversation",
+            conversationId = ActiveConversationId,
+            title = newTitle.Trim(),
+        });
+        if (GetBool(res, "ok"))
+        {
+            ActiveConversationTitle = newTitle.Trim();
+            StatusBarText = $"Renamed conversation to '{ActiveConversationTitle}'.";
+            _ = RefreshConversationsListOnlyAsync();
+        }
+        else
+        {
+            StatusBarText = "Rename failed: " + GetStr(res, "error");
+        }
+    }
+
+    public async Task BranchConversationFromAsync(ChatMessageItem? upTo)
+    {
+        if (Messages.Count == 0)
+        {
+            StartNewConversation();
+            return;
+        }
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"Branched from conversation \"{ActiveConversationTitle}\" ({ActiveConversationId}).");
+        sb.AppendLine("Context summary of prior turns:");
+        int count = 0;
+        foreach (var m in Messages)
+        {
+            if (m.IsSystem) continue;
+            string snippet = m.Content.Length > 600 ? m.Content[..600] + "..." : m.Content;
+            sb.AppendLine($"- [{m.Author}]: {snippet.Replace("\r", "").Replace("\n", " ")}");
+            count++;
+            if (upTo != null && ReferenceEquals(m, upTo)) break;
+            if (count >= 12) break;
+        }
+        sb.AppendLine("\nContinue from this branched context with my next instruction:");
+        StartNewConversation();
+        PromptText = sb.ToString();
+        StatusBarText = $"Branched {count} turn(s) into a new conversation draft. Edit or press Send.";
+    }
+
+    public async Task ExportConversationAsync(string format = "markdown")
+    {
+        if (string.IsNullOrEmpty(ActiveConversationId))
+        {
+            StatusBarText = "Open or start a conversation before exporting.";
+            return;
+        }
+        string ext = format == "json" ? "json" : "md";
+        string safeId = ActiveConversationId.Replace("/", "_").Replace("\\", "_");
+        string relPath = $"dustcode_export_{safeId}.{ext}";
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "export_conversation",
+            conversationId = ActiveConversationId,
+            format,
+            destPath = relPath,
+        });
+        if (GetBool(res, "ok"))
+        {
+            StatusBarText = $"Exported conversation to {relPath}";
+            await RefreshProjectTreeAsync();
+            await OpenProjectFileAsync(relPath);
+        }
+        else
+        {
+            StatusBarText = "Export failed: " + GetStr(res, "error");
+        }
+    }
+
+    public async Task RefreshSharingAsync()
+    {
+        SharingEntries.Clear();
+        if (string.IsNullOrEmpty(ActiveConversationId))
+        {
+            SharingSummary = "No active conversation selected.";
+            return;
+        }
+        JsonElement res = await _bridge.CallAsync(new { cmd = "get_conversation_sharing", conversationId = ActiveConversationId });
+        if (!GetBool(res, "ok"))
+        {
+            SharingSummary = "Sharing unavailable: " + GetStr(res, "error");
+            return;
+        }
+        if (res.TryGetProperty("sharing", out var sh) && sh.ValueKind == JsonValueKind.Object)
+        {
+            if (sh.TryGetProperty("owner", out var own) && own.ValueKind == JsonValueKind.Object)
+            {
+                SharingEntries.Add(new SharingEntryItem { Kind = "owner", Id = GetStr(own, "id"), Display = GetStr(own, "email", GetStr(own, "id")) });
+            }
+            if (sh.TryGetProperty("members", out var mems) && mems.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var m in mems.EnumerateArray())
+                {
+                    SharingEntries.Add(new SharingEntryItem { Kind = "member", Id = GetStr(m, "id"), Display = GetStr(m, "email", GetStr(m, "id")) });
+                }
+            }
+            if (sh.TryGetProperty("groups", out var grps) && grps.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var g in grps.EnumerateArray())
+                {
+                    SharingEntries.Add(new SharingEntryItem { Kind = "group", Id = GetStr(g, "id"), Display = GetStr(g, "name", GetStr(g, "id")) });
+                }
+            }
+            if (sh.TryGetProperty("keys", out var keys) && keys.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var k in keys.EnumerateArray())
+                {
+                    SharingEntries.Add(new SharingEntryItem { Kind = "key", Id = GetStr(k, "id"), Display = GetStr(k, "name", GetStr(k, "id")) });
+                }
+            }
+            SharingSummary = $"{SharingEntries.Count} principal(s) have access to this conversation.";
+        }
+    }
+
+    public async Task ShareConversationAsync(string target, bool isGroup, string permission = "write")
+    {
+        if (string.IsNullOrEmpty(ActiveConversationId) || string.IsNullOrWhiteSpace(target)) return;
+        object change = isGroup
+            ? new { groupName = target.Trim(), permission }
+            : new { email = target.Trim(), permission };
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "update_conversation_sharing",
+            conversationId = ActiveConversationId,
+            changes = new[] { change },
+        });
+        if (GetBool(res, "ok"))
+        {
+            ShareTargetInput = "";
+            StatusBarText = permission == "none" ? $"Removed access for {target}." : $"Shared conversation with {target}.";
+            await RefreshSharingAsync();
+        }
+        else
+        {
+            SharingSummary = "Share update failed: " + GetStr(res, "error");
+        }
+    }
+
+    public async Task RevokeSharingEntryAsync(SharingEntryItem entry)
+    {
+        if (!entry.CanRevoke || string.IsNullOrEmpty(ActiveConversationId)) return;
+        object change = entry.Kind switch
+        {
+            "group" => new { groupName = entry.Display, permission = "none" },
+            "key" => new { keyId = entry.Id, permission = "none" },
+            _ => new { email = entry.Display, permission = "none" },
+        };
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "update_conversation_sharing",
+            conversationId = ActiveConversationId,
+            changes = new[] { change },
+        });
+        if (GetBool(res, "ok"))
+        {
+            StatusBarText = $"Revoked access for {entry.Display}.";
+            await RefreshSharingAsync();
+        }
+        else
+        {
+            SharingSummary = "Revoke failed: " + GetStr(res, "error");
+        }
+    }
+
+    public async Task OpenGeneratedFileAsync(GeneratedFileItem gf)
+    {
+        if (string.IsNullOrEmpty(ActiveConversationId)) return;
+        StatusBarText = $"Downloading {gf.DisplayLabel}...";
+        JsonElement res = !string.IsNullOrEmpty(gf.FilePath)
+            ? await _bridge.CallAsync(new { cmd = "download_conversation_file", conversationId = ActiveConversationId, filePath = gf.FilePath })
+            : await _bridge.CallAsync(new { cmd = "download_dust_file", fileId = gf.FileId });
+        if (!GetBool(res, "ok"))
+        {
+            StatusBarText = "Download failed: " + GetStr(res, "error");
+            return;
+        }
+        SelectedFilePath = $"[Dust] {gf.DisplayLabel}";
+        if (!OpenEditorTabs.Contains(SelectedFilePath)) OpenEditorTabs.Insert(0, SelectedFilePath);
+        _editorContent = GetStr(res, "content");
+        RaisePropertyChanged(nameof(EditorContent));
+        EditorDirty = false;
+        IsWorkbenchVisible = true;
+        StatusBarText = $"Opened generated file {gf.DisplayLabel}";
+    }
+
+    public async Task SearchWorkspaceAsync()
+    {
+        if (!IsAuthenticated) return;
+        string q = KnowledgeSearchQuery.Trim();
+        if (string.IsNullOrEmpty(q))
+        {
+            KnowledgeStatusText = "Enter a search query across workspace data sources & Pods.";
+            return;
+        }
+        KnowledgeStatusText = $"Searching workspace for '{q}'...";
+        KnowledgeResults.Clear();
+        JsonElement res = await _bridge.CallAsync(new { cmd = "search_workspace", query = q });
+        if (!GetBool(res, "ok"))
+        {
+            KnowledgeStatusText = "Search failed: " + GetStr(res, "error");
+            return;
+        }
+        if (res.TryGetProperty("nodes", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var n in arr.EnumerateArray())
+            {
+                string dsName = "";
+                if (n.TryGetProperty("dataSource", out var ds) && ds.ValueKind == JsonValueKind.Object)
+                {
+                    dsName = GetStr(ds, "name");
+                }
+                KnowledgeResults.Add(new KnowledgeNodeItem
+                {
+                    NodeId = GetStr(n, "internalId", GetStr(n, "nodeId")),
+                    Title = GetStr(n, "title", "Untitled"),
+                    MimeType = GetStr(n, "mimeType", GetStr(n, "type")),
+                    SourceUrl = GetStr(n, "sourceUrl"),
+                    DataSourceName = dsName,
+                    SpaceId = GetStr(n, "spaceId"),
+                });
+            }
+        }
+        KnowledgeStatusText = $"Found {KnowledgeResults.Count} workspace node(s) for '{q}'.";
+    }
+
+    public void InsertKnowledgeReference(KnowledgeNodeItem node)
+    {
+        string refLine = string.IsNullOrEmpty(node.SourceUrl)
+            ? $"Reference Dust knowledge node \"{node.Title}\" (id: {node.NodeId}): "
+            : $"Reference Dust knowledge \"{node.Title}\" ({node.SourceUrl}): ";
+        PromptText = string.IsNullOrWhiteSpace(PromptText) ? refLine : PromptText + "\n" + refLine;
+        StatusBarText = $"Inserted reference to '{node.Title}'.";
+    }
+
+    public async Task RefreshSkillsAndTriggersAsync()
+    {
+        if (!IsAuthenticated) return;
+        JsonElement skRes = await _bridge.CallAsync(new { cmd = "list_skills" });
+        WorkspaceSkills.Clear();
+        if (GetBool(skRes, "ok") && skRes.TryGetProperty("skills", out var sArr) && sArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var sk in sArr.EnumerateArray())
+            {
+                WorkspaceSkills.Add(new WorkspaceSkillItem
+                {
+                    SId = GetStr(sk, "sId"),
+                    Name = GetStr(sk, "name"),
+                    Description = GetStr(sk, "description"),
+                    Availability = GetStr(sk, "availability"),
+                });
+            }
+        }
+        JsonElement trRes = await _bridge.CallAsync(new { cmd = "list_triggers" });
+        WorkspaceTriggers.Clear();
+        if (GetBool(trRes, "ok") && trRes.TryGetProperty("triggers", out var tArr) && tArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var tr in tArr.EnumerateArray())
+            {
+                WorkspaceTriggers.Add(new WorkspaceTriggerItem
+                {
+                    SId = GetStr(tr, "sId"),
+                    Name = GetStr(tr, "name"),
+                    Kind = GetStr(tr, "kind", "schedule"),
+                    Status = GetStr(tr, "status", "enabled"),
+                });
+            }
+        }
+    }
+
+    public void InsertSkillIntoPrompt(WorkspaceSkillItem skill)
+    {
+        string tag = $"Use workspace skill \"{skill.Name}\": ";
+        PromptText = string.IsNullOrWhiteSpace(PromptText) ? tag : PromptText + "\n" + tag;
+        StatusBarText = $"Inserted skill '{skill.Name}' into prompt.";
+    }
+
+    private static double GetDouble(JsonElement el, string prop, double fallback = 0.0)
+    {
+        if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number)
+        {
+            if (v.TryGetDouble(out double d)) return d;
+        }
+        return fallback;
     }
 
     public void OpenDustInBrowser()

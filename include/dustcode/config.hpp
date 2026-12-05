@@ -83,6 +83,9 @@ struct AppConfig {
     int max_tool_rounds = 25;
     int command_timeout_sec = 60;
     bool allow_outside_workspace = false;
+    std::string credit_seat_tier;          // "", "free" (500), "pro" (8000), "max" (40000), "custom"
+    double credit_monthly_budget = 0.0;    // 0 = unset
+    double credit_remaining_override = -1.0; // <0 = unset; >=0 = user-synced remaining credits baseline
 
     std::string api_base_url() const;
     std::string effective_workos_base_url() const;

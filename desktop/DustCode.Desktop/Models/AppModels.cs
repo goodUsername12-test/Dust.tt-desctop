@@ -242,10 +242,49 @@ public sealed class ChatMessageItem : ObservableObject
         set => SetProperty(ref _isError, value);
     }
 
+    private string _feedbackThumb = "";
+    private string _tokenSummary = "";
+
+    public string FeedbackThumb
+    {
+        get => _feedbackThumb;
+        set
+        {
+            if (SetProperty(ref _feedbackThumb, value))
+            {
+                RaisePropertyChanged(nameof(ThumbUpLabel));
+                RaisePropertyChanged(nameof(ThumbDownLabel));
+            }
+        }
+    }
+
+    public string ThumbUpLabel => _feedbackThumb == "up" ? "Liked" : "Like";
+    public string ThumbDownLabel => _feedbackThumb == "down" ? "Disliked" : "Dislike";
+
+    public string TokenSummary
+    {
+        get => _tokenSummary;
+        set
+        {
+            if (SetProperty(ref _tokenSummary, value))
+            {
+                RaisePropertyChanged(nameof(HasTokenSummary));
+            }
+        }
+    }
+
+    public bool HasTokenSummary => !string.IsNullOrWhiteSpace(_tokenSummary);
+    public bool CanGiveFeedback => IsAssistant && !string.IsNullOrEmpty(MessageId);
+    public bool CanEditMessage => IsUser && !string.IsNullOrEmpty(MessageId);
+
     public ObservableCollection<ToolActivityItem> ToolActivities { get; } = new();
     public bool HasToolActivities => ToolActivities.Count > 0;
 
+    public ObservableCollection<GeneratedFileItem> GeneratedFiles { get; } = new();
+    public bool HasGeneratedFiles => GeneratedFiles.Count > 0;
+
     public void NotifyToolsChanged() => RaisePropertyChanged(nameof(HasToolActivities));
+    public void NotifyFilesChanged() => RaisePropertyChanged(nameof(HasGeneratedFiles));
 }
 
 public sealed class PodFileItem
@@ -323,4 +362,102 @@ public sealed class PersonalAuthPromptItem
     public string Provider { get; init; } = "";
     public string ToolName { get; init; } = "";
     public string Message { get; init; } = "";
+}
+
+
+public sealed class GeneratedFileItem
+{
+    public string FileId { get; init; } = "";
+    public string FilePath { get; init; } = "";
+    public string Title { get; init; } = "";
+    public string ContentType { get; init; } = "";
+    public string DisplayLabel => !string.IsNullOrEmpty(Title) ? Title : (!string.IsNullOrEmpty(FilePath) ? FilePath : FileId);
+}
+
+public sealed class CreditSeatOption
+{
+    public string Value { get; init; } = "";
+    public string Label { get; init; } = "Not set";
+    public double DefaultBudget { get; init; } = 0;
+    public override string ToString() => Label;
+}
+
+public sealed class ConsumptionModelRow
+{
+    public string DisplayName { get; init; } = "";
+    public string ProviderId { get; init; } = "";
+    public double AttributedCredits { get; init; }
+    public string Summary => $"{DisplayName} ({ProviderId})  -  {AttributedCredits:F2} cr";
+}
+
+public sealed class ConsumptionToolRow
+{
+    public string Label { get; init; } = "";
+    public string ToolName { get; init; } = "";
+    public long CallCount { get; init; }
+    public double AttributedCredits { get; init; }
+    public double DirectCredits { get; init; }
+    public string Summary => $"{Label} x{CallCount}  -  {AttributedCredits:F2} cr (direct {DirectCredits:F2})";
+}
+
+public sealed class ConsumptionAgentRow
+{
+    public string Name { get; init; } = "";
+    public double BilledCredits { get; init; }
+    public double AgentWorkCredits { get; init; }
+    public string Summary => $"@{Name}  -  {BilledCredits:F2} cr (work {AgentWorkCredits:F2})";
+}
+
+public sealed class AnalyticsUsageRow
+{
+    public string Name { get; init; } = "";
+    public long Messages { get; init; }
+    public double Credits { get; init; }
+    public string Summary => $"{Name}  -  {Credits:F2} cr ({Messages} msgs)";
+}
+
+public sealed class WorkspaceSkillItem
+{
+    public string SId { get; init; } = "";
+    public string Name { get; init; } = "";
+    public string Description { get; init; } = "";
+    public string Availability { get; init; } = "";
+    public string Badge => string.IsNullOrEmpty(Availability) ? SId : $"{Availability}  |  {SId}";
+}
+
+public sealed class WorkspaceTriggerItem
+{
+    public string SId { get; init; } = "";
+    public string Name { get; init; } = "";
+    public string Kind { get; init; } = "";
+    public string Status { get; init; } = "";
+    public string Summary => $"{Name} [{Kind}] ({Status})";
+}
+
+public sealed class KnowledgeNodeItem
+{
+    public string NodeId { get; init; } = "";
+    public string Title { get; init; } = "";
+    public string MimeType { get; init; } = "";
+    public string SourceUrl { get; init; } = "";
+    public string DataSourceName { get; init; } = "";
+    public string SpaceId { get; init; } = "";
+    public string Subtitle => string.IsNullOrEmpty(DataSourceName) ? MimeType : $"{DataSourceName}  |  {MimeType}";
+}
+
+public sealed class SharingEntryItem
+{
+    public string Kind { get; init; } = "member"; // owner | member | group | key
+    public string Id { get; init; } = "";
+    public string Display { get; init; } = "";
+    public bool CanRevoke => Kind != "owner";
+    public string Badge => Kind.ToUpperInvariant();
+}
+
+public sealed class CommandPaletteItem
+{
+    public string CommandId { get; init; } = "";
+    public string Title { get; init; } = "";
+    public string Subtitle { get; init; } = "";
+    public string Shortcut { get; init; } = "";
 }

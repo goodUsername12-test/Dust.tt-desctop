@@ -3,8 +3,8 @@
 101 ICON "dustcode.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,4,0,0
- PRODUCTVERSION 2,4,0,0
+ FILEVERSION 3,0,0,0
+ PRODUCTVERSION 3,0,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "DustCode Desktop"
             VALUE "FileDescription", "DustCode Desktop - Native C++20 & C# Coding Agent for Dust.tt"
-            VALUE "FileVersion", "2.6.0.0"
+            VALUE "FileVersion", "3.0.0.0"
             VALUE "InternalName", "dustcode.exe"
             VALUE "OriginalFilename", "dustcode.exe"
             VALUE "ProductName", "DustCode Desktop"
-            VALUE "ProductVersion", "2.6.0.0"
+            VALUE "ProductVersion", "3.0.0.0"
         END
     END
     BLOCK "VarFileInfo"
