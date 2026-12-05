@@ -676,7 +676,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public async Task InitializeAsync()
     {
         InitCommandPalette();
-        AppendLog($"DustCode Desktop 3.0.0 Studio initialized (C++20 Core {NativeBridge.GetVersion()})");
+        AppendLog($"DustCode Desktop 3.1.0 Studio initialized (C++20 Core {NativeBridge.GetVersion()})");
         await RefreshFromConfigAsync();
         await RefreshProjectTreeAsync();
     }
@@ -3345,10 +3345,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         string output = GetStr(res, "output");
         if (!string.IsNullOrEmpty(output))
         {
-            TerminalOutput += $"
-=== Local Verify ===
-{output}
-";
+            TerminalOutput += $"\n=== Local Verify ===\n{output}\n";
         }
         StatusBarText = GetBool(res, "ok")
             ? $"Verified cleanly ({DiagnosticsBadgeText})"

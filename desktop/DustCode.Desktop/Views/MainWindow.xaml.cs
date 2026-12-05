@@ -786,14 +786,12 @@ public partial class MainWindow : Window
                 int curLine = 1;
                 while (curLine < targetLine && idx < text.Length)
                 {
-                    int nl = text.IndexOf('
-', idx);
+                    int nl = text.IndexOf('\n', idx);
                     if (nl < 0) break;
                     idx = nl + 1;
                     curLine++;
                 }
-                int lineEnd = text.IndexOf('
-', idx);
+                int lineEnd = text.IndexOf('\n', idx);
                 if (lineEnd < 0) lineEnd = text.Length;
                 TxtCodeEditor.Focus();
                 TxtCodeEditor.Select(idx, Math.Max(0, lineEnd - idx));
