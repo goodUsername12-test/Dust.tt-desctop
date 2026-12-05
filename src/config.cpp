@@ -199,6 +199,15 @@ std::string AppConfig::effective_workos_base_url() const {
     return "https://api.workos.com";
 }
 
+std::string AppConfig::effective_github_api_base_url() const {
+    if (!github_api_base_url.empty()) {
+        std::string u = github_api_base_url;
+        while (!u.empty() && u.back() == '/') u.pop_back();
+        return u;
+    }
+    return "https://api.github.com";
+}
+
 std::string approval_mode_to_string(ApprovalMode m) {
     switch (m) {
         case ApprovalMode::ReadOnly: return "read-only";
@@ -458,9 +467,8 @@ AppConfig load_config(const std::filesystem::path& path) {
     if (cfg.max_tool_rounds < 1) cfg.max_tool_rounds = 1;
     if (cfg.max_tool_rounds > 100) cfg.max_tool_rounds = 100;
 
-    cfg.command_timeout_sec = static_cast<int>(j.get("command_timeout_sec").as_int(60));
-    if (cfg.command_timeout_sec < 5) cfg.command_timeout_sec = 5;
-    if (cfg.command_timeout_sec > 600) cfg.command_timeout_sec = 600;
+    cfg.command_timeout_sec = static_cast<int>(j.get("command_timeout_sec").as_int(0));
+    if (cfg.command_timeout_sec < 0) cfg.command_timeout_sec = 0;
 
     cfg.allow_outside_workspace = j.get("allow_outside_workspace").as_bool(false);
     if (j.contains("filesystem_scope")) {
@@ -498,6 +506,15 @@ AppConfig load_config(const std::filesystem::path& path) {
     cfg.credit_seat_tier = j.get("credit_seat_tier").as_string_or("");
     cfg.credit_monthly_budget = j.get("credit_monthly_budget").as_double(0.0);
     cfg.credit_remaining_override = j.get("credit_remaining_override").as_double(-1.0);
+    cfg.github_token = unprotect_secret(j.get("github_token").as_string_or(""));
+    cfg.github_compile_repo = j.get("github_compile_repo").as_string_or("");
+    if (j.contains("github_compile_branch") && j.get("github_compile_branch").is_string() &&
+        !j.get("github_compile_branch").as_string().empty()) {
+        cfg.github_compile_branch = j.get("github_compile_branch").as_string();
+    }
+    cfg.github_compile_workflow = j.get("github_compile_workflow").as_string_or("");
+    cfg.github_api_base_url = j.get("github_api_base_url").as_string_or("");
+    cfg.auto_route_models = j.get("auto_route_models").as_bool(false);
     return cfg;
 }
 
@@ -554,6 +571,12 @@ bool save_config(const AppConfig& cfg, const std::filesystem::path& path, std::s
     if (!cfg.credit_seat_tier.empty()) j.set("credit_seat_tier", cfg.credit_seat_tier);
     if (cfg.credit_monthly_budget > 0.0) j.set("credit_monthly_budget", cfg.credit_monthly_budget);
     if (cfg.credit_remaining_override >= 0.0) j.set("credit_remaining_override", cfg.credit_remaining_override);
+    if (!cfg.github_token.empty()) j.set("github_token", protect_secret(cfg.github_token));
+    if (!cfg.github_compile_repo.empty()) j.set("github_compile_repo", cfg.github_compile_repo);
+    if (!cfg.github_compile_branch.empty()) j.set("github_compile_branch", cfg.github_compile_branch);
+    if (!cfg.github_compile_workflow.empty()) j.set("github_compile_workflow", cfg.github_compile_workflow);
+    if (!cfg.github_api_base_url.empty()) j.set("github_api_base_url", cfg.github_api_base_url);
+    j.set("auto_route_models", cfg.auto_route_models);
 
     std::filesystem::path tmp_path = path;
     tmp_path += ".tmp";
@@ -608,6 +631,12 @@ void apply_env_overrides(AppConfig& cfg) {
         cfg.default_agent_id = v;
         cfg.default_agent_name = v;
     }
+    if (cfg.github_token.empty()) {
+        if (auto v = get_env_str("DUSTCODE_GITHUB_TOKEN"); !v.empty()) cfg.github_token = v;
+        else if (auto v2 = get_env_str("GH_TOKEN"); !v2.empty()) cfg.github_token = v2;
+        else if (auto v3 = get_env_str("GITHUB_TOKEN"); !v3.empty()) cfg.github_token = v3;
+    }
+    if (auto v = get_env_str("DUSTCODE_GITHUB_API_URL"); !v.empty()) cfg.github_api_base_url = v;
 }
 
 }  // namespace dustcode

@@ -117,6 +117,7 @@ struct DcHandle {
         tools.set_redact_secrets(cfg.redact_secrets);
         tools.set_protect_git_internals(cfg.protect_git_internals);
         tools.set_github_automation(cfg.github_automation);
+        tools.set_cloud_compile_config(cfg);
         if (!config_path.empty() && config_path.has_parent_path()) {
             tools.set_audit_log_path(config_path.parent_path() / "audit.jsonl");
         }
@@ -143,6 +144,13 @@ struct DcHandle {
                 arr.push_back(std::move(o));
             }
             ev.set("todos", std::move(arr));
+            emit_event(ev);
+        });
+
+        tools.set_diagnostics_callback([this](const VerificationSummary& vs) {
+            Json ev = Json::object();
+            ev.set("event", "coding_diagnostics");
+            ev.set("verification", vs.to_json());
             emit_event(ev);
         });
     }
@@ -328,6 +336,12 @@ struct DcHandle {
         out.set("creditSeatTier", cfg.credit_seat_tier);
         out.set("creditMonthlyBudget", cfg.credit_monthly_budget);
         out.set("creditRemainingOverride", cfg.credit_remaining_override);
+        out.set("githubTokenSet", !cfg.github_token.empty());
+        out.set("githubCompileRepo", cfg.github_compile_repo);
+        out.set("githubCompileBranch", cfg.github_compile_branch);
+        out.set("githubCompileWorkflow", cfg.github_compile_workflow);
+        out.set("autoRouteModels", cfg.auto_route_models);
+        out.set("verification", tools.latest_verification().to_json());
         Json todos_arr = Json::array();
         for (const auto& t : tools.todos()) {
             Json to = Json::object();
@@ -485,8 +499,28 @@ struct DcHandle {
                     cfg.max_tool_rounds = std::clamp(static_cast<int>(req.get("maxToolRounds").as_int(20)), 1, 100);
                 }
                 if (req.contains("commandTimeoutSec")) {
-                    cfg.command_timeout_sec = std::clamp(static_cast<int>(req.get("commandTimeoutSec").as_int(60)), 5, 600);
+                    cfg.command_timeout_sec = std::max(0, static_cast<int>(req.get("commandTimeoutSec").as_int(0)));
                 }
+                if (req.contains("githubToken") && req.get("githubToken").is_string()) {
+                    cfg.github_token = req.get("githubToken").as_string();
+                }
+                if (req.contains("githubCompileRepo") && req.get("githubCompileRepo").is_string()) {
+                    cfg.github_compile_repo = req.get("githubCompileRepo").as_string();
+                }
+                if (req.contains("githubCompileBranch") && req.get("githubCompileBranch").is_string()) {
+                    std::string br = req.get("githubCompileBranch").as_string();
+                    cfg.github_compile_branch = br.empty() ? "dustcode-cloud-build" : br;
+                }
+                if (req.contains("githubCompileWorkflow") && req.get("githubCompileWorkflow").is_string()) {
+                    cfg.github_compile_workflow = req.get("githubCompileWorkflow").as_string();
+                }
+                if (req.contains("githubApiBaseUrl") && req.get("githubApiBaseUrl").is_string()) {
+                    cfg.github_api_base_url = req.get("githubApiBaseUrl").as_string();
+                }
+                if (req.contains("autoRouteModels")) {
+                    cfg.auto_route_models = req.get("autoRouteModels").as_bool(false);
+                }
+                tools.set_cloud_compile_config(cfg);
                 if (req.contains("lastProjectDir")) {
                     cfg.last_project_dir = req.get("lastProjectDir").as_string_or("");
                 }
@@ -1767,22 +1801,29 @@ struct DcHandle {
         }
 
         if (cmd == "local_run_command") {
-            // Direct user-initiated terminal execution in project workbench (bypasses AI approval prompt)
+            // Direct user-initiated terminal execution in project workbench (no forced timeout)
             std::string command = req.get("command").as_string_or("");
             std::string cwd = req.get("cwd").as_string_or(".");
-            int timeout_sec = static_cast<int>(req.get("timeoutSec").as_int(60));
+            int timeout_sec = std::max(0, static_cast<int>(req.get("timeoutSec").as_int(0)));
             LocalToolExecutor direct_exec(tools.workspace_root(), ApprovalMode::FullAuto,
                                           tools.allow_outside_workspace(), timeout_sec,
                                           tools.filesystem_scope(), tools.allowed_folders(),
                                           tools.sandbox_policy());
+            direct_exec.set_diagnostics_callback([this](const VerificationSummary& vs) {
+                Json ev = Json::object();
+                ev.set("event", "coding_diagnostics");
+                ev.set("verification", vs.to_json());
+                emit_event(ev);
+            });
             Json args = Json::object();
             args.set("command", command);
             args.set("cwd", cwd);
-            args.set("timeout_sec", timeout_sec);
+            if (timeout_sec > 0) args.set("timeout_sec", timeout_sec);
             ToolExecutionResult r = direct_exec.execute("run_command", args);
             Json out = Json::object();
             out.set("ok", r.ok);
             out.set("output", r.output);
+            out.set("verification", direct_exec.latest_verification().to_json());
             return out;
         }
 
@@ -2095,6 +2136,170 @@ struct DcHandle {
             return out;
         }
 
+        if (cmd == "analyze_project") {
+            size_t max_files = static_cast<size_t>(std::clamp<int64_t>(req.get("maxFiles").as_int(4000), 100, 20000));
+            size_t max_symbols = static_cast<size_t>(std::clamp<int64_t>(req.get("maxSymbols").as_int(120), 10, 500));
+            RepoProfile prof = analyze_repository(tools.workspace_root(), max_files, max_symbols);
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("profile", prof.to_json());
+            out.set("summary", prof.format_summary());
+            return out;
+        }
+
+        if (cmd == "verify_project") {
+            LocalToolExecutor direct_exec(tools.workspace_root(), ApprovalMode::FullAuto,
+                                          tools.allow_outside_workspace(), 0,
+                                          tools.filesystem_scope(), tools.allowed_folders(),
+                                          tools.sandbox_policy());
+            direct_exec.set_cloud_compile_config(tools.cloud_compile_config());
+            direct_exec.set_diagnostics_callback([this](const VerificationSummary& vs) {
+                Json ev = Json::object();
+                ev.set("event", "coding_diagnostics");
+                ev.set("verification", vs.to_json());
+                emit_event(ev);
+            });
+            Json args = Json::object();
+            if (req.contains("buildCommand")) args.set("build_command", req.get("buildCommand").as_string_or(""));
+            if (req.contains("focusedTestCommand")) args.set("focused_test_command", req.get("focusedTestCommand").as_string_or(""));
+            if (req.contains("testCommand")) args.set("test_command", req.get("testCommand").as_string_or(""));
+            if (req.contains("staticCheckCommand")) args.set("static_check_command", req.get("staticCheckCommand").as_string_or(""));
+            args.set("run_tests", req.get("runTests").as_bool(true));
+            args.set("run_static_checks", req.get("runStaticChecks").as_bool(false));
+            ToolExecutionResult r = direct_exec.execute("verify_project", args);
+            Json out = Json::object();
+            out.set("ok", r.ok);
+            out.set("output", r.output);
+            out.set("verification", direct_exec.latest_verification().to_json());
+            return out;
+        }
+
+        if (cmd == "parse_diagnostics") {
+            std::string raw_text = req.get("output").as_string_or("");
+            int exit_code = static_cast<int>(req.get("exitCode").as_int(1));
+            DiagnosticsReport rep = parse_build_and_test_diagnostics(raw_text, exit_code, tools.workspace_root());
+            Json out = Json::object();
+            out.set("ok", true);
+            out.set("diagnostics", rep.to_json());
+            out.set("formatted", rep.format_for_agent(30));
+            return out;
+        }
+
+        if (cmd == "set_cloud_compile_config") {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                if (req.contains("githubToken") && req.get("githubToken").is_string()) {
+                    std::string tok = req.get("githubToken").as_string();
+                    if (!tok.empty() || req.get("clearToken").as_bool(false)) {
+                        cfg.github_token = tok;
+                    }
+                } else if (req.get("clearToken").as_bool(false)) {
+                    cfg.github_token.clear();
+                }
+                if (req.contains("githubCompileRepo") && req.get("githubCompileRepo").is_string()) {
+                    cfg.github_compile_repo = req.get("githubCompileRepo").as_string();
+                }
+                if (req.contains("githubCompileBranch") && req.get("githubCompileBranch").is_string()) {
+                    std::string br = req.get("githubCompileBranch").as_string();
+                    cfg.github_compile_branch = br.empty() ? "dustcode-cloud-build" : br;
+                }
+                if (req.contains("githubCompileWorkflow") && req.get("githubCompileWorkflow").is_string()) {
+                    cfg.github_compile_workflow = req.get("githubCompileWorkflow").as_string();
+                }
+                if (req.contains("githubApiBaseUrl") && req.get("githubApiBaseUrl").is_string()) {
+                    cfg.github_api_base_url = req.get("githubApiBaseUrl").as_string();
+                }
+                if (req.contains("autoRouteModels")) {
+                    cfg.auto_route_models = req.get("autoRouteModels").as_bool(false);
+                }
+                save_config(cfg, config_path);
+                api.update_config(cfg);
+                tools.set_cloud_compile_config(cfg);
+            }
+            return build_config_json();
+        }
+
+        if (cmd == "github_cloud_compile") {
+            AppConfig snap_cfg;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                snap_cfg = cfg;
+            }
+            CloudCompileRequest cr;
+            cr.action = req.get("action").as_string_or("sync_and_compile");
+            cr.repo = req.get("repo").as_string_or("");
+            cr.branch = req.get("branch").as_string_or("");
+            cr.workflow = req.get("workflow").as_string_or("");
+            cr.runner_os = req.get("runnerOs").as_string_or("windows-latest");
+            cr.build_command = req.get("buildCommand").as_string_or("");
+            cr.test_command = req.get("testCommand").as_string_or("");
+            cr.artifact_path = req.get("artifactPath").as_string_or("");
+            cr.commit_message = req.get("commitMessage").as_string_or("");
+            cr.ensure_workflow = req.get("ensureWorkflow").as_bool(true);
+            cr.wait_for_completion = req.get("waitForCompletion").as_bool(true);
+            cr.download_artifacts = req.get("downloadArtifacts").as_bool(false);
+            cr.run_id = req.get("runId").as_int(0);
+            cr.artifact_id = req.get("artifactId").as_int(0);
+            cr.artifact_name = req.get("artifactName").as_string_or("");
+            cr.output_dir = req.get("outputDir").as_string_or("");
+            if (req.contains("pollIntervalMs")) {
+                cr.poll_interval_ms = static_cast<int>(req.get("pollIntervalMs").as_int(5000));
+            }
+
+            GitHubCloudCompiler compiler(snap_cfg, tools.workspace_root());
+            CloudCompileResult ccr = compiler.execute(cr, &cancel_turn, [this](const std::string& msg) {
+                Json ev = Json::object();
+                ev.set("event", "status");
+                ev.set("text", msg);
+                emit_event(ev);
+            });
+
+            if (ccr.diagnostics.error_count > 0 || ccr.run_id > 0) {
+                VerificationSummary vs = tools.latest_verification();
+                vs.cloud_build_status = ccr.ok ? ("passed (Run #" + std::to_string(ccr.run_id) + ")")
+                                               : ("failed: " + (ccr.error.empty() ? ccr.run_conclusion : ccr.error));
+                if (ccr.diagnostics.error_count > 0 || ccr.diagnostics.test_failure_count > 0) {
+                    vs.diagnostics = ccr.diagnostics;
+                }
+                vs.build_ok = ccr.ok;
+                vs.phase = ccr.ok ? "verified" : "fixing";
+                Json ev = Json::object();
+                ev.set("event", "coding_diagnostics");
+                ev.set("verification", vs.to_json());
+                emit_event(ev);
+            }
+
+            Json out = ccr.to_json();
+            out.set("formatted", ccr.format_for_agent());
+            return out;
+        }
+
+        if (cmd == "rollback_last_turn") {
+            std::string msg;
+            std::vector<std::string> reverted;
+            bool ok = tools.rollback_last_edit_transaction(msg, &reverted);
+            Json out = Json::object();
+            out.set("ok", ok);
+            out.set("message", msg);
+            Json arr = Json::array();
+            for (const auto& rp : reverted) arr.push_back(rp);
+            out.set("revertedFiles", std::move(arr));
+            return out;
+        }
+
+        if (cmd == "get_task_checkpoint") {
+            Json out = Json::object();
+            if (auto cp = load_task_checkpoint(tools.workspace_root())) {
+                out.set("ok", true);
+                out.set("hasCheckpoint", true);
+                out.set("checkpoint", cp->to_json());
+            } else {
+                out.set("ok", true);
+                out.set("hasCheckpoint", false);
+            }
+            return out;
+        }
+
         err.set("error", "Unknown command: " + cmd);
         return err;
     }
@@ -2103,7 +2308,7 @@ struct DcHandle {
 extern "C" {
 
 DUSTCODE_API const char* dc_version(void) {
-    return "3.0.0";
+    return "3.1.0";
 }
 
 DUSTCODE_API DcHandle* dc_create(const char* config_path_utf8, const char* workdir_utf8) {

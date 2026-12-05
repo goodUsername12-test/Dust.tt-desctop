@@ -213,6 +213,35 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                                    std::atomic<bool>* cancel_flag,
                                    const std::vector<UploadedFileInfo>& attachments) {
     TurnResult result;
+    tools_.begin_edit_transaction("turn");
+
+    // Optional automatic fast/coding/deep reasoning effort routing when auto_route_models is enabled
+    std::optional<ModelSelection> turn_model = model_selection_;
+    if (api_.config().auto_route_models && turn_model.has_value() && !turn_model->model_id.empty()) {
+        ModelRouteDecision route = recommend_model_route(user_message, nullptr);
+        if (turn_model->reasoning_effort.empty() || turn_model->reasoning_effort == "auto") {
+            turn_model->reasoning_effort = route.recommended_effort;
+        }
+        if (cb.on_status) {
+            cb.on_status("Auto-Route: " + route.tier + " (effort=" + route.recommended_effort + ")");
+        }
+    }
+
+    auto save_failure_checkpoint = [&](const std::string& reason, const std::string& next_hint) {
+        TaskCheckpoint cp;
+        cp.objective = user_message.substr(0, std::min<size_t>(400, user_message.size()));
+        cp.phase = "blocked";
+        cp.pause_reason = reason;
+        cp.modified_files = tools_.current_transaction_modified_files();
+        VerificationSummary lv = tools_.latest_verification();
+        cp.last_build_status = lv.build_status;
+        cp.last_test_summary = lv.full_tests_status;
+        cp.last_error_signature = lv.diagnostics.error_signature;
+        cp.last_diagnostics_summary = lv.diagnostics.compact_summary;
+        cp.next_step = next_hint;
+        save_task_checkpoint(tools_.workspace_root(), cp, nullptr);
+    };
+
     if (is_native_mcp_active()) {
         mcp_bridge_->ensure_ready_before_turn();
     }
@@ -279,7 +308,7 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
             }
             if (auto_title.empty()) auto_title = "DustCode Session";
             send_res = api_.create_conversation(outgoing, agent_sid_, mcp_ids, ref, auto_title,
-                                                model_selection_, space_id_,
+                                                turn_model, space_id_,
                                                 round == 0 ? attachments : std::vector<UploadedFileInfo>{});
             if (send_res.ok) {
                 conversation_id_ = ref.conversation_id;
@@ -292,12 +321,14 @@ TurnResult AgentSession::send_turn(const std::string& user_message,
                     }
                 }
             }
-            send_res = api_.post_message(conversation_id_, outgoing, agent_sid_, mcp_ids, ref, model_selection_);
+            send_res = api_.post_message(conversation_id_, outgoing, agent_sid_, mcp_ids, ref, turn_model);
         }
 
         if (!send_res.ok) {
             result.error = send_res.error;
             result.conversation_id = conversation_id_;
+            save_failure_checkpoint(result.error.empty() ? "Dust API request failed" : result.error,
+                                    "Resume task from saved checkpoint once API/credits/network are ready.");
             return result;
         }
 

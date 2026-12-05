@@ -2090,7 +2090,8 @@ SandboxExecResult run_sandboxed_command(const SandboxCommandSpec& spec,
                                         std::atomic<bool>* cancel_flag,
                                         size_t max_output_bytes) {
     SandboxExecResult res;
-    int timeout_sec = std::clamp(spec.timeout_sec, 1, 600);
+    const bool has_timeout = (spec.timeout_sec > 0);
+    const int timeout_sec = has_timeout ? spec.timeout_sec : 0;
 
 #ifdef _WIN32
     SpawnedWinProcess sp = spawn_windows_sandboxed(spec);
@@ -2126,7 +2127,7 @@ SandboxExecResult run_sandboxed_command(const SandboxCommandSpec& spec,
             else TerminateProcess(sp.process, 130);
             break;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (has_timeout && std::chrono::steady_clock::now() >= deadline) {
             res.timed_out = true;
             if (sp.job) TerminateJobObject(sp.job, 124);
             else TerminateProcess(sp.process, 124);
@@ -2176,7 +2177,7 @@ SandboxExecResult run_sandboxed_command(const SandboxCommandSpec& spec,
                     else TerminateProcess(sp2.process, 130);
                     break;
                 }
-                if (std::chrono::steady_clock::now() >= dl2) {
+                if (has_timeout && std::chrono::steady_clock::now() >= dl2) {
                     retry.timed_out = true;
                     if (sp2.job) TerminateJobObject(sp2.job, 124);
                     else TerminateProcess(sp2.process, 124);
@@ -2251,7 +2252,7 @@ SandboxExecResult run_sandboxed_command(const SandboxCommandSpec& spec,
             child_exited = true;
             break;
         }
-        if (!child_exited && std::chrono::steady_clock::now() >= deadline) {
+        if (has_timeout && !child_exited && std::chrono::steady_clock::now() >= deadline) {
             res.timed_out = true;
             ::kill(-sp.pid, SIGKILL);
             ::waitpid(sp.pid, &status, 0);

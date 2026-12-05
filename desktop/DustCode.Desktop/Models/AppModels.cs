@@ -461,3 +461,31 @@ public sealed class CommandPaletteItem
     public string Subtitle { get; init; } = "";
     public string Shortcut { get; init; } = "";
 }
+
+public sealed class CodeDiagnosticItem
+{
+    public string File { get; init; } = "";
+    public int Line { get; init; }
+    public int Column { get; init; }
+    public string Code { get; init; } = "";
+    public string Severity { get; init; } = "error";
+    public string Category { get; init; } = "compile";
+    public string Symbol { get; init; } = "";
+    public string Message { get; init; } = "";
+    public string LikelyCause { get; init; } = "";
+    public string SuggestedFix { get; init; } = "";
+    public string Location => string.IsNullOrEmpty(File) ? "(build)" : (Line > 0 ? $"{File}:{Line}" : File);
+    public string Header => $"[{(string.IsNullOrEmpty(Code) ? Severity.ToUpperInvariant() : $"{Severity.ToUpperInvariant()} {Code}")}] {Location}";
+    public bool CanOpenFile => !string.IsNullOrEmpty(File);
+}
+
+public sealed class CloudArtifactViewItem
+{
+    public long Id { get; init; }
+    public string Name { get; init; } = "";
+    public long SizeBytes { get; init; }
+    public string LocalSavedPath { get; init; } = "";
+    public string Summary => string.IsNullOrEmpty(LocalSavedPath)
+        ? $"{Name} ({SizeBytes:N0} B)"
+        : $"{Name} ({SizeBytes:N0} B) -> saved";
+}

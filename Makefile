@@ -14,6 +14,8 @@ CORE_SRCS := \
 	src/oauth.cpp \
 	src/dust_api.cpp \
 	src/os_sandbox.cpp \
+	src/coding_engine.cpp \
+	src/github_cloud_compile.cpp \
 	src/local_tools.cpp \
 	src/mcp_bridge.cpp \
 	src/tool_loop.cpp \

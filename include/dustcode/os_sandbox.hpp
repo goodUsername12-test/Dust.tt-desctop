@@ -33,7 +33,7 @@ struct SandboxCommandSpec {
     std::string command;
     std::filesystem::path cwd;
     std::string shell = "cmd";  // "cmd" or "powershell" on Windows; "/bin/sh" on POSIX
-    int timeout_sec = 60;
+    int timeout_sec = 0;  // 0 = no forced timeout (runs until exit or cancel)
     SandboxPolicy policy = SandboxPolicy::WorkspaceWrite;
     std::filesystem::path workspace_root;
     std::vector<std::filesystem::path> allowed_folders;

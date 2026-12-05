@@ -493,7 +493,7 @@ public partial class MainWindow : Window
             if (MessageBox.Show(
                     "Enable Unrestricted Auto Mode (Zero Approval Prompts)?\n\n" +
                     "DustCode will execute all local file edits, patches, commands, builds, Git operations, and workspace tools automatically without asking for approval.\n\n" +
-                    "Continuous audit logging, secret redaction, timeouts, and Esc/Cancel remain active.",
+                    "Continuous audit logging, secret redaction, and Esc/Cancel remain active (no forced command timeouts).",
                     "Enable Unrestricted Auto Mode",
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Warning) == MessageBoxResult.Yes)
@@ -551,7 +551,7 @@ public partial class MainWindow : Window
             _vm.IsWorkbenchVisible = true;
             WorkbenchColumn.Width = new GridLength(390);
         }
-        WorkbenchTabs.SelectedIndex = 3;
+        WorkbenchTabs.SelectedIndex = 4;
         await _vm.RefreshConversationConsumptionAsync();
         await _vm.RefreshCreditsAndAnalyticsAsync();
     }
@@ -708,6 +708,119 @@ public partial class MainWindow : Window
         {
             _vm.CloseEditorTab(path);
         }
+    }
+
+    private void BtnOpenChecksTab_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.IsWorkbenchVisible = true;
+        WorkbenchColumn.Width = new GridLength(430);
+        WorkbenchTabs.SelectedIndex = 3; // Checks tab
+    }
+
+    private async void BtnVerifyProject_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.IsWorkbenchVisible = true;
+        WorkbenchColumn.Width = new GridLength(430);
+        WorkbenchTabs.SelectedIndex = 3;
+        await _vm.VerifyProjectLocallyAsync(false);
+    }
+
+    private async void BtnGitHubCloudCompile_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.IsWorkbenchVisible = true;
+        WorkbenchColumn.Width = new GridLength(430);
+        WorkbenchTabs.SelectedIndex = 3;
+        await _vm.RunGitHubCloudCompileAsync("sync_and_compile", downloadArtifacts: false);
+    }
+
+    private async void BtnDownloadCloudArtifacts_Click(object sender, RoutedEventArgs e)
+    {
+        await _vm.RunGitHubCloudCompileAsync("download_artifact", downloadArtifacts: true);
+    }
+
+    private void BtnOpenCloudRun_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.OpenCloudRunInBrowser();
+    }
+
+    private async void BtnAnalyzeProject_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.IsWorkbenchVisible = true;
+        WorkbenchColumn.Width = new GridLength(430);
+        WorkbenchTabs.SelectedIndex = 3;
+        await _vm.AnalyzeProjectAsync();
+    }
+
+    private async void BtnRollbackTurn_Click(object sender, RoutedEventArgs e)
+    {
+        if (MessageBox.Show(
+                "Atomically roll back all file modifications made in the latest edit transaction?",
+                "Rollback Last Turn",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question) == MessageBoxResult.Yes)
+        {
+            await _vm.RollbackLastTurnAsync();
+        }
+    }
+
+    private void BtnFixErrorsWithAi_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.SendDiagnosticsToAgentPrompt();
+        TxtPrompt.Focus();
+        TxtPrompt.CaretIndex = _vm.PromptText.Length;
+    }
+
+    private async void BtnOpenDiagnostic_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is CodeDiagnosticItem diag && !string.IsNullOrEmpty(diag.File))
+        {
+            await _vm.OpenProjectFileAsync(diag.File);
+            _vm.IsWorkbenchVisible = true;
+            WorkbenchColumn.Width = new GridLength(430);
+            WorkbenchTabs.SelectedIndex = 0; // Editor tab
+            if (diag.Line > 0 && TxtCodeEditor != null)
+            {
+                string text = _vm.EditorContent ?? "";
+                int targetLine = Math.Max(1, diag.Line);
+                int idx = 0;
+                int curLine = 1;
+                while (curLine < targetLine && idx < text.Length)
+                {
+                    int nl = text.IndexOf('
+', idx);
+                    if (nl < 0) break;
+                    idx = nl + 1;
+                    curLine++;
+                }
+                int lineEnd = text.IndexOf('
+', idx);
+                if (lineEnd < 0) lineEnd = text.Length;
+                TxtCodeEditor.Focus();
+                TxtCodeEditor.Select(idx, Math.Max(0, lineEnd - idx));
+                TxtCodeEditor.ScrollToLine(Math.Max(0, targetLine - 1));
+            }
+        }
+    }
+
+    private async void BtnSaveCloudConfig_Click(object sender, RoutedEventArgs e)
+    {
+        string tok = PwdGitHubToken.Password;
+        await _vm.SaveCloudCompileConfigAsync(string.IsNullOrWhiteSpace(tok) ? null : tok.Trim(), clearToken: false);
+        if (!string.IsNullOrWhiteSpace(tok)) PwdGitHubToken.Clear();
+    }
+
+    private async void BtnClearGitHubToken_Click(object sender, RoutedEventArgs e)
+    {
+        PwdGitHubToken.Clear();
+        await _vm.SaveCloudCompileConfigAsync(null, clearToken: true);
+    }
+
+    private async void BtnDetectCloudCompile_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.IsWorkbenchVisible = true;
+        WorkbenchColumn.Width = new GridLength(430);
+        WorkbenchTabs.SelectedIndex = 3;
+        await _vm.RunGitHubCloudCompileAsync("detect", downloadArtifacts: false);
     }
 
     private string? PromptInputDialog(string title, string label, string initialValue)

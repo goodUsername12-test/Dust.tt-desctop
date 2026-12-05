@@ -47,7 +47,7 @@ public static class SelfTestRunner
         // 1. Verify bundled C++20 native DLL loads cleanly (even when dustcode.exe is copied alone to an empty folder!)
         string nativeVer = NativeBridge.GetVersion();
         Console.WriteLine($"Native C++20 Core version: {nativeVer}");
-        Check(nativeVer == "3.0.0", "Native C++20 core version == 3.0.0");
+        Check(nativeVer == "3.1.0", "Native C++20 core version == 3.1.0");
 
         // 2. Verify Dust model catalog completeness
         var models = DustModelCatalog.CreateDefaultModels();
@@ -441,7 +441,7 @@ public static class SelfTestRunner
             bool listOk = mcpListResult.Task.Wait(TimeSpan.FromSeconds(5));
             bool callOk = mcpCallResult.Task.Wait(TimeSpan.FromSeconds(5));
             Check(initOk && mcpInitResult.Task.Result.Contains("2025-03-26"), "Open-stream WinHTTP MCP initialize completed without 8KB blocking");
-            Check(listOk && mcpListResult.Task.Result.Contains("list_dir") && mcpListResult.Task.Result.Contains("apply_patch") && mcpListResult.Task.Result.Contains("read_multiple_files") && mcpListResult.Task.Result.Contains("find_symbol") && mcpListResult.Task.Result.Contains("git_branch") && mcpListResult.Task.Result.Contains("revert_file") && mcpListResult.Task.Result.Contains("todo_write") && mcpListResult.Task.Result.Contains("github_cli"), "Open-stream WinHTTP MCP tools/list delivered all 28 Claude Code/Codex local tools");
+            Check(listOk && mcpListResult.Task.Result.Contains("list_dir") && mcpListResult.Task.Result.Contains("apply_patch") && mcpListResult.Task.Result.Contains("read_multiple_files") && mcpListResult.Task.Result.Contains("find_symbol") && mcpListResult.Task.Result.Contains("git_branch") && mcpListResult.Task.Result.Contains("revert_file") && mcpListResult.Task.Result.Contains("todo_write") && mcpListResult.Task.Result.Contains("github_cli") && mcpListResult.Task.Result.Contains("analyze_project") && mcpListResult.Task.Result.Contains("verify_project") && mcpListResult.Task.Result.Contains("parse_errors") && mcpListResult.Task.Result.Contains("github_cloud_compile") && mcpListResult.Task.Result.Contains("rollback_edits"), "Open-stream WinHTTP MCP tools/list delivered all 33 Coding Engine & GitHub Cloud Compile tools");
             Check(callOk && mcpCallResult.Task.Result.Contains("hello.txt"), "Open-stream WinHTTP MCP tools/call(list_dir) returned real local Windows file hello.txt");
 
             JsonElement rDiag = default;
@@ -485,6 +485,17 @@ public static class SelfTestRunner
             Check(rFb.GetProperty("ok").GetBoolean(), "submit_feedback posts thumbs-up feedback");
             var rSh = bridge.CallSync(new { cmd = "get_conversation_sharing", conversationId = "conv_win_1" });
             Check(rSh.GetProperty("ok").GetBoolean(), "get_conversation_sharing fetches conversation sharing");
+            // v3.1.0 Coding Engine, Diagnostics Parser, GitHub Cloud Compile Config & Zero Forced Timeouts
+            var rAnalyze = bridge.CallSync(new { cmd = "analyze_project" });
+            Check(rAnalyze.GetProperty("ok").GetBoolean() && rAnalyze.GetProperty("profile").GetProperty("toolchains").GetArrayLength() >= 10, "analyze_project indexes repo & toolchains");
+            var rDiagParse = bridge.CallSync(new { cmd = "parse_diagnostics", output = "src\\app.cpp(42,10): error C2065: 'foo': undeclared identifier\nMainViewModel.cs(18,5): error CS0103: The name 'bar' does not exist", exitCode = 1 });
+            Check(rDiagParse.GetProperty("ok").GetBoolean() && rDiagParse.GetProperty("diagnostics").GetProperty("errorCount").GetInt32() == 2, "parse_diagnostics parses MSVC C++ & C# compiler errors");
+            var rCloudCfg = bridge.CallSync(new { cmd = "set_cloud_compile_config", githubToken = "ghp_win_secret_999", githubCompileRepo = "test-owner/test-repo", githubCompileBranch = "dustcode-cloud-build", autoRouteModels = true });
+            Check(rCloudCfg.GetProperty("ok").GetBoolean() && rCloudCfg.GetProperty("githubTokenSet").GetBoolean() && rCloudCfg.GetProperty("autoRouteModels").GetBoolean(), "set_cloud_compile_config persists DPAPI-protected GitHub token & auto-route");
+            string diskCfg2 = File.ReadAllText(cfgPath);
+            Check(!diskCfg2.Contains("ghp_win_secret_999"), "GitHub token is DPAPI-encrypted on disk (not plaintext)");
+            var rCloudDetect = bridge.CallSync(new { cmd = "github_cloud_compile", action = "detect" });
+            Check(rCloudDetect.GetProperty("ok").GetBoolean() && rCloudDetect.GetProperty("repo").GetString() == "test-owner/test-repo", "github_cloud_compile detect resolves repo & auth");
             var rRevAcl = bridge.CallSync(new { cmd = "revoke_sandbox_acls" });
             Check(rRevAcl.GetProperty("ok").GetBoolean(), "revoke_sandbox_acls succeeds");
 

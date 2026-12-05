@@ -128,6 +128,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         new CreditSeatOption { Value = "custom", Label = "Custom Credit Budget", DefaultBudget = 10000 },
     };
     public ObservableCollection<CommandPaletteItem> FilteredPaletteCommands { get; } = new();
+    public ObservableCollection<CodeDiagnosticItem> Diagnostics { get; } = new();
+    public ObservableCollection<CloudArtifactViewItem> CloudArtifacts { get; } = new();
     private readonly List<CommandPaletteItem> _allPaletteCommands = new();
 
     private double _conversationBilledCredits;
@@ -159,6 +161,27 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private bool _shareTargetIsGroup;
     private bool _isCommandPaletteOpen;
     private string _commandPaletteFilter = "";
+    private string _codingPhase = "idle";
+    private bool _verifCodeChanged;
+    private string _verifBuildStatus = "Not run";
+    private string _verifFocusedTests = "Not run";
+    private string _verifFullTests = "Not run";
+    private string _verifStaticCheck = "Not run";
+    private string _verifCloudBuild = "Not run";
+    private string _verifFailureLayer = "none";
+    private string _verifLoopWarning = "";
+    private int _diagErrorCount;
+    private int _diagWarningCount;
+    private int _diagTestFailureCount;
+    private string _repoAnalysisSummary = "Click 'Analyze Repo' to index languages, build systems, local compilers, GitHub workflows, and top symbols.";
+    private bool _localCompilerMissing;
+    private string _cloudCompileOutput = "";
+    private string _cloudLastRunUrl = "";
+    private bool _githubTokenSet;
+    private string _githubCompileRepo = "";
+    private string _githubCompileBranch = "dustcode-cloud-build";
+    private string _githubCompileWorkflow = "";
+    private bool _autoRouteModels;
 
     public List<string> ApprovalModes { get; } = new() { "read-only", "suggest", "auto-edit", "full-auto", "unrestricted-auto" };
     public List<AccessScopeOption> AccessScopes { get; } = new()
@@ -380,7 +403,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public double Checkpoint600Percent => Math.Clamp((_conversationBilledCredits / 600.0) * 100.0, 0.0, 100.0);
 
     public string CreditsRemainingDisplay
     {
@@ -440,13 +462,77 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    public string CodingPhase
+    {
+        get => _codingPhase;
+        private set
+        {
+            if (SetProperty(ref _codingPhase, value))
+            {
+                RaisePropertyChanged(nameof(CodingPhaseLabel));
+            }
+        }
+    }
+
+    public string CodingPhaseLabel => _codingPhase switch
+    {
+        "indexing" => "INDEXING",
+        "planning" => "PLANNING",
+        "editing" => "EDITING",
+        "building" => "BUILDING",
+        "cloud_building" => "GITHUB BUILD",
+        "testing" => "TESTING",
+        "fixing" => "FIXING",
+        "verified" => "VERIFIED",
+        "blocked" => "BLOCKED",
+        _ => "READY",
+    };
+
+    public string DiagnosticsBadgeText
+    {
+        get
+        {
+            int errs = _diagErrorCount + _diagTestFailureCount;
+            if (errs > 0) return $"{errs} Error{(errs == 1 ? "" : "s")}";
+            if (_diagWarningCount > 0) return $"0 Err / {_diagWarningCount} Warn";
+            return "Checks: Clean";
+        }
+    }
+
+    public bool HasDiagnosticsErrors => (_diagErrorCount + _diagTestFailureCount) > 0;
+    public bool VerifCodeChanged { get => _verifCodeChanged; private set => SetProperty(ref _verifCodeChanged, value); }
+    public string VerifBuildStatus { get => _verifBuildStatus; private set => SetProperty(ref _verifBuildStatus, value); }
+    public string VerifFocusedTests { get => _verifFocusedTests; private set => SetProperty(ref _verifFocusedTests, value); }
+    public string VerifFullTests { get => _verifFullTests; private set => SetProperty(ref _verifFullTests, value); }
+    public string VerifStaticCheck { get => _verifStaticCheck; private set => SetProperty(ref _verifStaticCheck, value); }
+    public string VerifCloudBuild { get => _verifCloudBuild; private set => SetProperty(ref _verifCloudBuild, value); }
+    public string VerifFailureLayer { get => _verifFailureLayer; private set => SetProperty(ref _verifFailureLayer, value); }
+    public string VerifLoopWarning { get => _verifLoopWarning; private set => SetProperty(ref _verifLoopWarning, value); }
+    public string RepoAnalysisSummary { get => _repoAnalysisSummary; private set => SetProperty(ref _repoAnalysisSummary, value); }
+    public bool LocalCompilerMissing { get => _localCompilerMissing; private set => SetProperty(ref _localCompilerMissing, value); }
+    public string CloudCompileOutput { get => _cloudCompileOutput; private set => SetProperty(ref _cloudCompileOutput, value); }
+    public string CloudLastRunUrl { get => _cloudLastRunUrl; private set => SetProperty(ref _cloudLastRunUrl, value); }
+    public bool HasCloudRunUrl => !string.IsNullOrEmpty(_cloudLastRunUrl);
+    public bool GitHubTokenSet
+    {
+        get => _githubTokenSet;
+        private set
+        {
+            if (SetProperty(ref _githubTokenSet, value)) RaisePropertyChanged(nameof(GitHubTokenStatusText));
+        }
+    }
+    public string GitHubTokenStatusText => _githubTokenSet ? "GitHub Token: Saved (DPAPI encrypted)" : "GitHub Token: Not set (uses GH_TOKEN or gh auth if available)";
+    public string GitHubCompileRepo { get => _githubCompileRepo; set => SetProperty(ref _githubCompileRepo, value); }
+    public string GitHubCompileBranch { get => _githubCompileBranch; set => SetProperty(ref _githubCompileBranch, value); }
+    public string GitHubCompileWorkflow { get => _githubCompileWorkflow; set => SetProperty(ref _githubCompileWorkflow, value); }
+    public bool AutoRouteModels { get => _autoRouteModels; set => SetProperty(ref _autoRouteModels, value); }
+
     private void NotifyCreditComputed()
     {
         RaisePropertyChanged(nameof(SessionTotalTokensEst));
         RaisePropertyChanged(nameof(EffectiveBudgetCredits));
         RaisePropertyChanged(nameof(EffectiveRemainingCredits));
         RaisePropertyChanged(nameof(CreditsRemainingPercent));
-        RaisePropertyChanged(nameof(Checkpoint600Percent));
         RaisePropertyChanged(nameof(CreditsRemainingDisplay));
         RaisePropertyChanged(nameof(CreditsHudText));
         RaisePropertyChanged(nameof(TokenBreakdownText));
@@ -648,6 +734,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             CreditRemainingInput = _creditRemainingOverride >= 0 ? _creditRemainingOverride.ToString("0.##") : "";
             NotifyCreditComputed();
             PopulateProjectInstructionFiles(cfg);
+            GitHubTokenSet = GetBool(cfg, "githubTokenSet");
+            GitHubCompileRepo = GetStr(cfg, "githubCompileRepo");
+            string ghBr = GetStr(cfg, "githubCompileBranch", "dustcode-cloud-build");
+            GitHubCompileBranch = string.IsNullOrEmpty(ghBr) ? "dustcode-cloud-build" : ghBr;
+            GitHubCompileWorkflow = GetStr(cfg, "githubCompileWorkflow");
+            AutoRouteModels = GetBool(cfg, "autoRouteModels");
+            if (cfg.TryGetProperty("verification", out var vObj) && vObj.ValueKind == JsonValueKind.Object)
+            {
+                ApplyVerificationJson(vObj);
+            }
 
             if (cfg.TryGetProperty("githubAutomation", out var ghObj) && ghObj.ValueKind == JsonValueKind.Object)
             {
@@ -1282,6 +1378,23 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             case "/skills":
                 await RefreshSkillsAndTriggersAsync();
                 AddSystemNotice($"Loaded {WorkspaceSkills.Count} workspace skill(s) and {WorkspaceTriggers.Count} trigger(s).");
+                return true;
+            case "/verify":
+            case "/check":
+                await VerifyProjectLocallyAsync(false);
+                AddSystemNotice($"Verification finished: Build={VerifBuildStatus} | FullTests={VerifFullTests} | {DiagnosticsBadgeText}");
+                return true;
+            case "/analyze":
+                await AnalyzeProjectAsync();
+                AddSystemNotice(RepoAnalysisSummary);
+                return true;
+            case "/cloudbuild":
+            case "/ghcompile":
+                await RunGitHubCloudCompileAsync(string.IsNullOrWhiteSpace(arg) ? "sync_and_compile" : arg.Trim(), downloadArtifacts: false);
+                AddSystemNotice($"GitHub Cloud Compile: {VerifCloudBuild}");
+                return true;
+            case "/rollback":
+                await RollbackLastTurnAsync();
                 return true;
             case "/status":
                 AddSystemNotice($"Workspace: {SelectedWorkspace?.Name ?? "none"} | Auth: {AuthModeLabel} | Agent: @{SelectedAgent?.Name ?? "Dust"} | Model: {SelectedModel?.DisplayName ?? "Default"} | {CreditsHudText} | {McpStatusText} | Folder: {ProjectRoot}");
@@ -2001,7 +2114,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 cmd = "local_run_command",
                 command = cmd,
                 cwd = ".",
-                timeoutSec = 120,
+                timeoutSec = 0,
             });
             string output = GetStr(res, "output");
             TerminalOutput += output + "\n";
@@ -2387,6 +2500,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 }
                 break;
 
+            case "coding_diagnostics":
+                if (ev.TryGetProperty("verification", out var vEv) && vEv.ValueKind == JsonValueKind.Object)
+                {
+                    ApplyVerificationJson(vEv);
+                }
+                break;
+
             case "turn_finished":
             {
                 IsStreaming = false;
@@ -2487,6 +2607,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             new CommandPaletteItem { CommandId = "share", Title = "Manage Conversation Sharing", Subtitle = "View & edit members/groups with access to this Dust conversation", Shortcut = "/share" },
             new CommandPaletteItem { CommandId = "export_md", Title = "Export Conversation to Markdown", Subtitle = "Save full conversation + reasoning to your project folder", Shortcut = "/export" },
             new CommandPaletteItem { CommandId = "new_chat", Title = "New Conversation", Subtitle = "Start a fresh Dust conversation", Shortcut = "Ctrl+N" },
+            new CommandPaletteItem { CommandId = "verify_local", Title = "Build & Verify Project Locally", Subtitle = "Incremental build, structured error parser, and tests (no forced timeout)", Shortcut = "/verify" },
+            new CommandPaletteItem { CommandId = "github_compile", Title = "Compile Project on GitHub Actions", Subtitle = "Sync source to GitHub, run cloud build, parse errors & fetch artifacts", Shortcut = "/cloudbuild" },
+            new CommandPaletteItem { CommandId = "analyze_repo", Title = "Analyze Repository & Compilers", Subtitle = "Index languages, build systems, local compilers, GitHub workflows & symbols", Shortcut = "/analyze" },
+            new CommandPaletteItem { CommandId = "rollback_turn", Title = "Rollback Last Turn Edits", Subtitle = "Atomically revert all files modified in the latest edit transaction", Shortcut = "/rollback" },
             new CommandPaletteItem { CommandId = "git_diff", Title = "Refresh Live Git Diff", Subtitle = "Inspect current workspace git diff in Workbench -> Diffs", Shortcut = "Git" },
             new CommandPaletteItem { CommandId = "mcp_diag", Title = "Inspect Local MCP Diagnostics", Subtitle = "View live Client-Side MCP handshake, SSE & tool call metrics", Shortcut = "Ctrl+Shift+D" },
             new CommandPaletteItem { CommandId = "refresh_all", Title = "Refresh Workspace, Pods, Skills & Files", Subtitle = "Reload agents, Pods, tools, skills, triggers, and local files", Shortcut = "/refresh" },
@@ -2541,6 +2665,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 break;
             case "new_chat":
                 StartNewConversation();
+                break;
+            case "verify_local":
+                await VerifyProjectLocallyAsync(false);
+                break;
+            case "github_compile":
+                await RunGitHubCloudCompileAsync("sync_and_compile", downloadArtifacts: false);
+                break;
+            case "analyze_repo":
+                await AnalyzeProjectAsync();
+                break;
+            case "rollback_turn":
+                await RollbackLastTurnAsync();
                 break;
             case "git_diff":
                 await RefreshGitDiffAsync();
@@ -3111,6 +3247,218 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (v.TryGetInt64(out long n)) return n;
         }
         return fallback;
+    }
+
+    private void ApplyVerificationJson(JsonElement v)
+    {
+        VerifCodeChanged = GetBool(v, "codeChanged");
+        VerifBuildStatus = GetStr(v, "buildStatus", "not_run");
+        VerifFocusedTests = GetStr(v, "focusedTestsStatus", "not_run");
+        VerifFullTests = GetStr(v, "fullTestsStatus", "not_run");
+        VerifStaticCheck = GetStr(v, "staticCheckStatus", "not_run");
+        VerifCloudBuild = GetStr(v, "cloudBuildStatus", "not_run");
+        VerifLoopWarning = GetStr(v, "loopWarning");
+        CodingPhase = GetStr(v, "phase", "idle");
+
+        Diagnostics.Clear();
+        _diagErrorCount = 0;
+        _diagWarningCount = 0;
+        _diagTestFailureCount = 0;
+        VerifFailureLayer = "none";
+
+        if (v.TryGetProperty("diagnostics", out var dObj) && dObj.ValueKind == JsonValueKind.Object)
+        {
+            _diagErrorCount = (int)GetLong(dObj, "errorCount");
+            _diagWarningCount = (int)GetLong(dObj, "warningCount");
+            _diagTestFailureCount = (int)GetLong(dObj, "testFailureCount");
+            if (dObj.TryGetProperty("failure", out var fObj) && fObj.ValueKind == JsonValueKind.Object)
+            {
+                VerifFailureLayer = GetStr(fObj, "layer", "none");
+                if (GetBool(fObj, "missingLocalCompiler")) LocalCompilerMissing = true;
+            }
+            if (dObj.TryGetProperty("diagnostics", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var d in arr.EnumerateArray())
+                {
+                    Diagnostics.Add(new CodeDiagnosticItem
+                    {
+                        File = GetStr(d, "file"),
+                        Line = (int)GetLong(d, "line"),
+                        Column = (int)GetLong(d, "column"),
+                        Code = GetStr(d, "code"),
+                        Severity = GetStr(d, "severity", "error"),
+                        Category = GetStr(d, "category", "compile"),
+                        Symbol = GetStr(d, "symbol"),
+                        Message = GetStr(d, "message"),
+                        LikelyCause = GetStr(d, "likelyCause"),
+                        SuggestedFix = GetStr(d, "suggestedFix"),
+                    });
+                }
+            }
+        }
+        RaisePropertyChanged(nameof(DiagnosticsBadgeText));
+        RaisePropertyChanged(nameof(HasDiagnosticsErrors));
+    }
+
+    public async Task AnalyzeProjectAsync()
+    {
+        CodingPhase = "indexing";
+        StatusBarText = "Analyzing workspace structure, compilers, and GitHub workflows...";
+        JsonElement res = await _bridge.CallAsync(new { cmd = "analyze_project", maxFiles = 4000, maxSymbols = 120 });
+        if (GetBool(res, "ok"))
+        {
+            RepoAnalysisSummary = GetStr(res, "summary");
+            if (res.TryGetProperty("profile", out var prof) && prof.ValueKind == JsonValueKind.Object)
+            {
+                LocalCompilerMissing = GetBool(prof, "githubCloudCompileRecommended");
+                if (string.IsNullOrWhiteSpace(GitHubCompileRepo))
+                {
+                    string detRepo = GetStr(prof, "gitRemoteOwnerRepo");
+                    if (!string.IsNullOrEmpty(detRepo)) GitHubCompileRepo = detRepo;
+                }
+            }
+            StatusBarText = LocalCompilerMissing
+                ? "Repo analyzed: local compiler missing — use GitHub Cloud Compile!"
+                : "Repository analysis complete.";
+        }
+        else
+        {
+            StatusBarText = "Repository analysis failed: " + GetStr(res, "error");
+        }
+        CodingPhase = "idle";
+    }
+
+    public async Task VerifyProjectLocallyAsync(bool includeStaticChecks = false)
+    {
+        CodingPhase = "building";
+        StatusBarText = "Running local build & test verification (no forced timeout)...";
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "verify_project",
+            runTests = true,
+            runStaticChecks = includeStaticChecks,
+        });
+        if (res.TryGetProperty("verification", out var vObj) && vObj.ValueKind == JsonValueKind.Object)
+        {
+            ApplyVerificationJson(vObj);
+        }
+        string output = GetStr(res, "output");
+        if (!string.IsNullOrEmpty(output))
+        {
+            TerminalOutput += $"
+=== Local Verify ===
+{output}
+";
+        }
+        StatusBarText = GetBool(res, "ok")
+            ? $"Verified cleanly ({DiagnosticsBadgeText})"
+            : $"Verification reported issues: {VerifFailureLayer} ({DiagnosticsBadgeText})";
+        AppendLog(StatusBarText);
+    }
+
+    public async Task SaveCloudCompileConfigAsync(string? newGithubToken = null, bool clearToken = false)
+    {
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "set_cloud_compile_config",
+            githubToken = newGithubToken ?? "",
+            clearToken,
+            githubCompileRepo = GitHubCompileRepo?.Trim() ?? "",
+            githubCompileBranch = string.IsNullOrWhiteSpace(GitHubCompileBranch) ? "dustcode-cloud-build" : GitHubCompileBranch.Trim(),
+            githubCompileWorkflow = GitHubCompileWorkflow?.Trim() ?? "",
+            autoRouteModels = AutoRouteModels,
+        });
+        if (GetBool(res, "ok"))
+        {
+            GitHubTokenSet = GetBool(res, "githubTokenSet");
+            GitHubCompileRepo = GetStr(res, "githubCompileRepo");
+            GitHubCompileBranch = GetStr(res, "githubCompileBranch", "dustcode-cloud-build");
+            GitHubCompileWorkflow = GetStr(res, "githubCompileWorkflow");
+            AutoRouteModels = GetBool(res, "autoRouteModels");
+            StatusBarText = "Saved GitHub Cloud Compile & Auto-Route settings.";
+        }
+        else
+        {
+            StatusBarText = "Failed saving cloud compile settings: " + GetStr(res, "error");
+        }
+    }
+
+    public async Task RunGitHubCloudCompileAsync(string action = "sync_and_compile", bool downloadArtifacts = false)
+    {
+        CodingPhase = "cloud_building";
+        StatusBarText = $"Running GitHub Cloud Compile ({action})...";
+        JsonElement res = await _bridge.CallAsync(new
+        {
+            cmd = "github_cloud_compile",
+            action,
+            repo = GitHubCompileRepo?.Trim() ?? "",
+            branch = string.IsNullOrWhiteSpace(GitHubCompileBranch) ? "dustcode-cloud-build" : GitHubCompileBranch.Trim(),
+            workflow = GitHubCompileWorkflow?.Trim() ?? "",
+            ensureWorkflow = true,
+            waitForCompletion = true,
+            downloadArtifacts,
+        });
+
+        CloudCompileOutput = GetStr(res, "formatted", GetStr(res, "summary", GetStr(res, "error")));
+        CloudLastRunUrl = GetStr(res, "runUrl");
+        RaisePropertyChanged(nameof(HasCloudRunUrl));
+
+        CloudArtifacts.Clear();
+        if (res.TryGetProperty("artifacts", out var aArr) && aArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in aArr.EnumerateArray())
+            {
+                CloudArtifacts.Add(new CloudArtifactViewItem
+                {
+                    Id = GetLong(a, "id"),
+                    Name = GetStr(a, "name"),
+                    SizeBytes = GetLong(a, "sizeBytes"),
+                    LocalSavedPath = GetStr(a, "localSavedPath"),
+                });
+            }
+        }
+
+        bool ok = GetBool(res, "ok");
+        StatusBarText = ok
+            ? GetStr(res, "summary", "GitHub Cloud Compile succeeded.")
+            : ("GitHub Cloud Compile: " + GetStr(res, "error", GetStr(res, "summary", "failed")));
+        AppendLog(StatusBarText);
+        if (ok) CodingPhase = "verified";
+    }
+
+    public async Task RollbackLastTurnAsync()
+    {
+        JsonElement res = await _bridge.CallAsync(new { cmd = "rollback_last_turn" });
+        string msg = GetStr(res, "message", GetStr(res, "error", "Rollback finished"));
+        StatusBarText = msg;
+        AddSystemNotice(msg);
+        await RefreshProjectTreeAsync();
+        await RefreshGitDiffAsync();
+    }
+
+    public void SendDiagnosticsToAgentPrompt()
+    {
+        if (Diagnostics.Count == 0)
+        {
+            PromptText = "Run verify_project on the workspace (or github_cloud_compile if the local compiler is missing), fix any compiler/test errors, and re-verify until everything passes.";
+            return;
+        }
+        var sb = new StringBuilder();
+        sb.AppendLine("Fix all of these structured compiler/test diagnostics cleanly, then rebuild and verify everything passes:");
+        int shown = 0;
+        foreach (var d in Diagnostics)
+        {
+            sb.AppendLine($"- {d.Header}: {d.Message}");
+            if (!string.IsNullOrEmpty(d.SuggestedFix)) sb.AppendLine($"  Hint: {d.SuggestedFix}");
+            if (++shown >= 15) break;
+        }
+        PromptText = sb.ToString().TrimEnd();
+    }
+
+    public void OpenCloudRunInBrowser()
+    {
+        if (string.IsNullOrEmpty(CloudLastRunUrl)) return;
+        try { Process.Start(new ProcessStartInfo(CloudLastRunUrl) { UseShellExecute = true }); } catch { }
     }
 
     public void Dispose()

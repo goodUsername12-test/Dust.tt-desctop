@@ -8,6 +8,8 @@
 #include "dustcode/sse_parser.hpp"
 #include "dustcode/tool_loop.hpp"
 #include "dustcode/oauth.hpp"
+#include "dustcode/coding_engine.hpp"
+#include "dustcode/github_cloud_compile.hpp"
 #include "dustcode/native_bridge.hpp"
 
 #include <atomic>
@@ -135,6 +137,9 @@ public:
     std::atomic<int> oauth_device_calls{0};
     std::atomic<int> oauth_poll_calls{0};
     std::atomic<int> oauth_refresh_calls{0};
+    std::atomic<int> gh_blob_calls{0};
+    std::atomic<int> gh_run_polls{0};
+    std::atomic<bool> gh_should_fail_build{true};
     std::atomic<int> answer_question_calls{0};
     std::atomic<int> file_upload_calls{0};
     std::string last_create_conv_body;
@@ -161,6 +166,16 @@ private:
             if (n <= 0) break;
             off += static_cast<size_t>(n);
         }
+    }
+
+    static void send_redirect(SocketType fd, const std::string& location) {
+        std::ostringstream oss;
+        oss << "HTTP/1.1 302 Found\r\n"
+            << "Location: " << location << "\r\n"
+            << "Content-Length: 0\r\n"
+            << "Connection: close\r\n\r\n";
+        std::string raw = oss.str();
+        ::send(fd, raw.data(), static_cast<int>(raw.size()), 0);
     }
 
     static void send_json(SocketType fd, int code, const std::string& body) {
@@ -261,6 +276,53 @@ private:
             send_json(client_fd, 200,
                       R"({"conversation":{"sId":"c30","title":"Studio v3 Chat","content":[[{"sId":"um_30","type":"user_message","content":"Hello","user":{"fullName":"Alice"}}],[{"sId":"am_30","type":"agent_message","content":"Done!","chainOfThought":"Checked files","configuration":{"sId":"dust","name":"Dust"},"actions":[{"functionCallName":"read_file","generatedFiles":[{"fileId":"","filePath":"conversation-c30/report.md","title":"report.md","contentType":"text/markdown"}]}]}]]}})");
 
+        } else if (method == "GET" && target == "/repos/test-owner/test-repo") {
+            send_json(client_fd, 200, R"({"full_name":"test-owner/test-repo","default_branch":"main"})");
+        } else if (method == "GET" && target == "/repos/test-owner/test-repo/git/ref/heads/dustcode-cloud-build") {
+            send_json(client_fd, 404, R"({"message":"Not Found"})");
+        } else if (method == "GET" && target == "/repos/test-owner/test-repo/git/ref/heads/main") {
+            send_json(client_fd, 200, R"({"ref":"refs/heads/main","object":{"sha":"basecommit111111111111111111111111111111"}})");
+        } else if (method == "GET" && target == "/repos/test-owner/test-repo/git/commits/basecommit111111111111111111111111111111") {
+            send_json(client_fd, 200, R"({"sha":"basecommit111111111111111111111111111111","tree":{"sha":"basetree22222222222222222222222222222222"}})");
+        } else if (method == "POST" && target == "/repos/test-owner/test-repo/git/blobs") {
+            int n = ++gh_blob_calls;
+            send_json(client_fd, 201, std::string("{\"sha\":\"blobsha_") + std::to_string(n) + "\"}");
+        } else if (method == "POST" && target == "/repos/test-owner/test-repo/git/trees") {
+            send_json(client_fd, 201, R"({"sha":"newtree333333333333333333333333333333333"})");
+        } else if (method == "POST" && target == "/repos/test-owner/test-repo/git/commits") {
+            send_json(client_fd, 201, R"({"sha":"newcommit4444444444444444444444444444444"})");
+        } else if (method == "POST" && target == "/repos/test-owner/test-repo/git/refs") {
+            send_json(client_fd, 201, R"({"ref":"refs/heads/dustcode-cloud-build","object":{"sha":"newcommit4444444444444444444444444444444"}})");
+        } else if (method == "PATCH" && target.find("/repos/test-owner/test-repo/git/refs/heads/") == 0) {
+            send_json(client_fd, 200, R"({"ref":"refs/heads/dustcode-cloud-build","object":{"sha":"newcommit4444444444444444444444444444444"}})");
+        } else if (method == "POST" && target.find("/repos/test-owner/test-repo/actions/workflows/") == 0 && target.find("/dispatches") != std::string::npos) {
+            send_json(client_fd, 204, "");
+        } else if (method == "GET" && target.find("/repos/test-owner/test-repo/actions/runs?") == 0) {
+            int p = ++gh_run_polls;
+            std::string st = (p == 1) ? "in_progress" : "completed";
+            std::string conc = (p == 1) ? "" : (gh_should_fail_build.load() ? "failure" : "success");
+            send_json(client_fd, 200,
+                      std::string("{\"workflow_runs\":[{\"id\":9001,\"head_sha\":\"newcommit4444444444444444444444444444444\",\"status\":\"") +
+                      st + "\",\"conclusion\":\"" + conc + "\",\"html_url\":\"https://github.com/test-owner/test-repo/actions/runs/9001\"}]}");
+        } else if (method == "GET" && target == "/repos/test-owner/test-repo/actions/runs/9001/jobs") {
+            if (gh_should_fail_build.load()) {
+                send_json(client_fd, 200,
+                          R"({"jobs":[{"id":7701,"name":"Windows MSVC Build","status":"completed","conclusion":"failure","html_url":"https://github.com/test-owner/test-repo/actions/runs/9001/job/7701","steps":[{"name":"Compile Release","conclusion":"failure"}]}]})");
+            } else {
+                send_json(client_fd, 200,
+                          R"({"jobs":[{"id":7702,"name":"Windows MSVC Build","status":"completed","conclusion":"success","html_url":"https://github.com/test-owner/test-repo/actions/runs/9001/job/7702","steps":[{"name":"Compile Release","conclusion":"success"}]}]})");
+            }
+        } else if (method == "GET" && target == "/repos/test-owner/test-repo/actions/jobs/7701/logs") {
+            send_redirect(client_fd, base_url() + "/blob/job7701.log");
+        } else if (method == "GET" && target == "/blob/job7701.log") {
+            send_json(client_fd, 200, "src/main.cpp(19,5): error C2065: 'missing_var': undeclared identifier\nLINK : fatal error LNK1120: 1 unresolved externals\n");
+        } else if (method == "GET" && target == "/repos/test-owner/test-repo/actions/runs/9001/artifacts") {
+            send_json(client_fd, 200,
+                      R"({"artifacts":[{"id":5501,"name":"dustcode-build-output","size_in_bytes":22,"expired":false,"archive_download_url":"http://127.0.0.1/art"}]})");
+        } else if (method == "GET" && target == "/repos/test-owner/test-repo/actions/artifacts/5501/zip") {
+            send_redirect(client_fd, base_url() + "/blob/artifact5501.zip");
+        } else if (method == "GET" && target == "/blob/artifact5501.zip") {
+            send_json(client_fd, 200, "PK\x03\x04MOCK_ZIP_ARTIFACT!");
         } else if (method == "GET" && target.find("/api/v1/w/w_v30/triggers") != std::string::npos) {
             send_json(client_fd, 200,
                       R"({"triggers":[{"sId":"trg_1","name":"Daily Summary","kind":"schedule","status":"enabled"}]})");
@@ -840,7 +902,7 @@ void test_oauth_models_spaces_and_native_bridge() {
     std::filesystem::create_directories(tmp_dir, ec);
     std::filesystem::path cfg_path = tmp_dir / "config.json";
 
-    CHECK(std::string(dc_version()) == "3.0.0");
+    CHECK(std::string(dc_version()) == "3.1.0");
     DcHandle* h = dc_create(cfg_path.string().c_str(), tmp_dir.string().c_str());
     CHECK(h != nullptr);
 
@@ -1169,7 +1231,7 @@ void test_v22_mcp_scopes_workdir_and_pods() {
 
     // 3. MCP tool definitions: 11 tools, zero `_meta.dust.stake = "never_ask"` (matching dust-cli!)
     Json defs = exec.mcp_tool_definitions_for_session();
-    CHECK(defs.is_array() && defs.size() == 28);
+    CHECK(defs.is_array() && defs.size() == 33);
     for (size_t i = 0; i < defs.size(); ++i) {
         const Json& t = defs.at_index(i);
         CHECK(!t.contains("_meta"));
@@ -1186,7 +1248,7 @@ void test_v22_mcp_scopes_workdir_and_pods() {
         CHECK(init_res.has_value());
         CHECK(init_res->get("id").as_int(-1) == 0);
         CHECK(init_res->get("result").get("protocolVersion").as_string_or("") == "2025-11-25");
-        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "3.0.0");
+        CHECK(init_res->get("result").get("serverInfo").get("version").as_string_or("") == "3.1.0");
         CHECK(init_res->get("result").get("instructions").as_string_or("").find("DustCode Desktop") != std::string::npos);
 
         Json notif = Json::parse(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").value();
@@ -2088,6 +2150,241 @@ int main() {
         dc_destroy(h);
         srv30.stop();
         std::filesystem::remove_all(tmp_v30, ec30);
+    }
+
+    // =========================================================================
+    // v3.1.0 Coding Engine, Multi-Lang Diagnostics, Zero Timeouts, Rollback & GitHub Cloud Compile
+    // =========================================================================
+    std::cout << "Running test_v31_coding_engine_diagnostics_rollback_and_github_cloud_compile...\n";
+    {
+        // 1. Default AppConfig has zero forced command timeout and persists GitHub Cloud Compile + Auto-Route
+        std::error_code ec31;
+        auto tmp_v31 = std::filesystem::temp_directory_path() / "dustcode_test_v31_studio";
+        std::filesystem::remove_all(tmp_v31, ec31);
+        std::filesystem::create_directories(tmp_v31 / "src", ec31);
+        std::filesystem::create_directories(tmp_v31 / ".git", ec31);
+        std::filesystem::create_directories(tmp_v31 / ".github" / "workflows", ec31);
+
+        {
+            AppConfig def_c;
+            CHECK(def_c.command_timeout_sec == 0);
+            def_c.workspace_id = "w31";
+            def_c.access_token = "sk-31";
+            def_c.github_token = "ghp_test_token_31";
+            def_c.github_compile_repo = "test-owner/test-repo";
+            def_c.github_compile_branch = "dustcode-cloud-build";
+            def_c.auto_route_models = true;
+            auto cfg_f = tmp_v31 / "cfg31.json";
+            CHECK(save_config(def_c, cfg_f));
+            AppConfig reloaded = load_config(cfg_f);
+            CHECK(reloaded.command_timeout_sec == 0);
+            CHECK(reloaded.github_token == "ghp_test_token_31");
+            CHECK(reloaded.github_compile_repo == "test-owner/test-repo");
+            CHECK(reloaded.auto_route_models == true);
+        }
+
+        // 2. Multi-language compiler/linker/test/sanitizer error parser
+        {
+            const std::string mixed_errors =
+                "src\\engine.cpp(42,10): error C2065: 'alpha': undeclared identifier\n"
+                "desktop/MainViewModel.cs(118,5): error CS0103: The name 'beta' does not exist in the current context [App.csproj]\n"
+                "desktop/MainWindow.xaml(88,12): error MC3074: The tag 'BadTag' does not exist\n"
+                "src/parser.cpp:99:14: error: 'gamma' was not declared in this scope\n"
+                "src/parser.cpp:104:9: warning: declaration of 'x' shadows a previous local [-Wshadow]\n"
+                "error[E0425]: cannot find value `delta` in this scope\n"
+                "  --> src/lib.rs:12:5\n"
+                "File \"tools/check.py\", line 14, in run_check\n"
+                "    print(z)\n"
+                "NameError: name 'z' is not defined\n"
+                "CMake Error at CMakeLists.txt:15 (add_executable):\n"
+                "  Cannot find source file: missing.cpp\n"
+                "SUMMARY: AddressSanitizer: heap-buffer-overflow\n"
+                "FAILED tests/test_core.py::test_parse - AssertionError\n";
+            DiagnosticsReport dr = parse_build_and_test_diagnostics(mixed_errors, 1, tmp_v31);
+            CHECK(dr.error_count >= 8);
+            CHECK(dr.warning_count >= 1);
+            CHECK(dr.test_failure_count >= 1);
+            CHECK(dr.failure.layer == "code_error");
+            CHECK(!dr.error_signature.empty());
+            bool found_msvc = false, found_cs = false, found_xaml = false, found_rust = false, found_py = false, found_asan = false;
+            for (const auto& d : dr.diagnostics) {
+                if (d.code == "C2065" && d.line == 42 && d.symbol == "alpha") found_msvc = true;
+                if (d.code == "CS0103" && d.line == 118) found_cs = true;
+                if (d.category == "xaml" && d.line == 88) found_xaml = true;
+                if (d.code == "E0425" && d.file == "src/lib.rs" && d.line == 12) found_rust = true;
+                if (d.code == "NameError" && d.file == "tools/check.py" && d.line == 14) found_py = true;
+                if (d.category == "sanitizer" && d.code == "ASAN") found_asan = true;
+            }
+            CHECK(found_msvc && found_cs && found_xaml && found_rust && found_py && found_asan);
+        }
+
+        // 3. Failure-layer classifier: missing local compiler recommends GitHub Cloud Compile!
+        {
+            DiagnosticsReport d_miss = parse_build_and_test_diagnostics("'cl' is not recognized as an internal or external command", 1);
+            CHECK(d_miss.failure.layer == "missing_compiler");
+            CHECK(d_miss.failure.missing_local_compiler == true);
+            CHECK(d_miss.failure.suggest_github_cloud_compile == true);
+
+            DiagnosticsReport d_sb = parse_build_and_test_diagnostics("[SANDBOX FAIL-CLOSED]\nBlocked in read-only mode/sandbox", 1);
+            CHECK(d_sb.failure.layer == "sandbox_blocked");
+
+            DiagnosticsReport d_net = parse_build_and_test_diagnostics("fatal: unable to access: Could not resolve host: github.com", 1);
+            CHECK(d_net.failure.layer == "network_error");
+        }
+
+        // 4. Loop protection (no artificial token limit!) + Model Router + Output Compactor
+        {
+            LoopTracker lt;
+            auto s1 = lt.record_outcome(false, "sig_aaa", 2);
+            CHECK(!s1.repeated_failure && s1.consecutive_count == 1);
+            auto s2 = lt.record_outcome(false, "sig_aaa", 2);
+            CHECK(!s2.repeated_failure && s2.consecutive_count == 2);
+            auto s3 = lt.record_outcome(false, "sig_aaa", 2);
+            CHECK(s3.repeated_failure && s3.consecutive_count == 3 && !s3.warning.empty());
+            auto s4 = lt.record_outcome(true, "", 0);
+            CHECK(!s4.repeated_failure && lt.consecutive_same_error() == 0);
+
+            auto r_fast = recommend_model_route("list files in src");
+            CHECK(r_fast.tier == "fast" && r_fast.recommended_effort == "low");
+            auto r_deep = recommend_model_route("refactor sandbox architecture and fix all ASan memory race bugs");
+            CHECK(r_deep.tier == "deep_reasoning" && r_deep.recommended_effort == "max_auto");
+
+            std::string huge_log(30000, 'X');
+            huge_log += "\nsrc/app.cpp:7:1: error: boom\n";
+            DiagnosticsReport dh = parse_build_and_test_diagnostics(huge_log, 1);
+            std::string compacted = compact_tool_output(huge_log, &dh, 2000);
+            CHECK(compacted.size() < 4000 && compacted.find("error: boom") != std::string::npos);
+        }
+
+        // 5. GitHub remote URL parser + Repository Analyzer + Workflow Generator
+        {
+            CHECK(parse_github_owner_repo_from_url("https://github.com/goodUsername12-test/Dust.tt-desctop.git") == "goodUsername12-test/Dust.tt-desctop");
+            CHECK(parse_github_owner_repo_from_url("git@github.com:test-owner/test-repo.git") == "test-owner/test-repo");
+
+            {
+                std::ofstream(tmp_v31 / "CMakeLists.txt") << "cmake_minimum_required(VERSION 3.20)\nproject(demo)\n";
+                std::ofstream(tmp_v31 / "DUSTCODE.md") << "# Project Rules\n";
+                std::ofstream(tmp_v31 / "src" / "main.cpp") << "class DemoEngine {};\nint main() { return 0; }\n";
+                std::ofstream(tmp_v31 / ".git" / "HEAD") << "ref: refs/heads/main\n";
+                std::ofstream(tmp_v31 / ".git" / "config") << "[remote \"origin\"]\n\turl = https://github.com/test-owner/test-repo.git\n";
+            }
+            RepoProfile rp = analyze_repository(tmp_v31);
+            CHECK(rp.primary_build_system == "cmake");
+            CHECK(rp.primary_language == "C++");
+            CHECK(rp.git_remote_owner_repo == "test-owner/test-repo");
+            CHECK(rp.git_branch == "main");
+            CHECK(!rp.symbols.empty() && rp.symbols.front().name == "DemoEngine");
+
+            std::string wf_yaml = GitHubCloudCompiler::generate_workflow_yaml(rp, "windows-latest");
+            CHECK(wf_yaml.find("runs-on: windows-latest") != std::string::npos);
+            CHECK(wf_yaml.find("cmake --build build") != std::string::npos);
+            CHECK(wf_yaml.find("actions/upload-artifact@v4") != std::string::npos);
+        }
+
+        // 6. Transactional Multi-File Turn Rollback & Real-Limit Task Checkpoint
+        {
+            LocalToolExecutor tx_tools(tmp_v31, ApprovalMode::FullAuto, false, 0);
+            tx_tools.begin_edit_transaction("test-turn-rollback");
+            Json ed = Json::object();
+            ed.set("path", "src/main.cpp");
+            ed.set("old_string", "return 0;");
+            ed.set("new_string", "return 42;");
+            CHECK(tx_tools.execute("edit_file", ed).ok);
+
+            Json wf = Json::object();
+            wf.set("path", "src/extra_created.cpp");
+            wf.set("content", "// newly added\n");
+            CHECK(tx_tools.execute("write_file", wf).ok);
+            CHECK(std::filesystem::exists(tmp_v31 / "src" / "extra_created.cpp"));
+            CHECK(tx_tools.current_transaction_modified_files().size() == 2);
+
+            std::string rb_msg;
+            std::vector<std::string> rb_paths;
+            CHECK(tx_tools.rollback_last_edit_transaction(rb_msg, &rb_paths));
+            CHECK(!std::filesystem::exists(tmp_v31 / "src" / "extra_created.cpp"));
+            std::ifstream check_main(tmp_v31 / "src" / "main.cpp");
+            std::string restored_main((std::istreambuf_iterator<char>(check_main)), std::istreambuf_iterator<char>());
+            CHECK(restored_main.find("return 0;") != std::string::npos);
+
+            TaskCheckpoint cp;
+            cp.objective = "Fix linker error";
+            cp.phase = "blocked";
+            cp.pause_reason = "HTTP 429 rate limit";
+            cp.modified_files.push_back("src/main.cpp");
+            cp.next_step = "Re-run verify_project";
+            CHECK(save_task_checkpoint(tmp_v31, cp));
+            auto loaded_cp = load_task_checkpoint(tmp_v31);
+            CHECK(loaded_cp.has_value() && loaded_cp->objective == "Fix linker error" && loaded_cp->modified_files.size() == 1);
+        }
+
+        // 7. End-to-End Mock GitHub Actions Cloud Compilation (failing log diagnostic parse + passing build artifact download!)
+        MockDustServer srv31;
+        CHECK(srv31.start());
+        {
+            auto cfg_p31 = tmp_v31 / "dc31.json";
+            DcHandle* h31 = dc_create(cfg_p31.string().c_str(), tmp_v31.string().c_str());
+            CHECK(h31 != nullptr);
+            auto call31 = [&](const Json& cmd) -> Json {
+                char* raw = dc_call_json(h31, cmd.dump().c_str());
+                std::string s_raw = raw ? std::string(raw) : "";
+                dc_free_string(raw);
+                auto parsed = Json::parse(s_raw);
+                return parsed ? *parsed : Json::object();
+            };
+
+            // Configure GitHub Cloud Compile pointing to local MockDustServer
+            Json sc = Json::object();
+            sc.set("cmd", "set_cloud_compile_config");
+            sc.set("githubToken", "ghp_mock_31");
+            sc.set("githubCompileRepo", "test-owner/test-repo");
+            sc.set("githubCompileBranch", "dustcode-cloud-build");
+            sc.set("githubApiBaseUrl", srv31.base_url());
+            sc.set("autoRouteModels", true);
+            Json r_sc = call31(sc);
+            CHECK(r_sc.get("ok").as_bool(false) && r_sc.get("githubTokenSet").as_bool(false) && r_sc.get("autoRouteModels").as_bool(false));
+
+            // 7a. Failing cloud compile: uploads files + auto-workflow, polls run, follows 302 job log redirect, parses MSVC C2065 + LNK1120!
+            srv31.gh_should_fail_build.store(true);
+            srv31.gh_run_polls.store(0);
+            Json cc_fail = Json::object();
+            cc_fail.set("cmd", "github_cloud_compile");
+            cc_fail.set("action", "sync_and_compile");
+            cc_fail.set("pollIntervalMs", 50);
+            Json r_fail = call31(cc_fail);
+            CHECK(!r_fail.get("ok").as_bool(true));
+            CHECK(r_fail.get("filesUploaded").as_int(0) >= 3);
+            CHECK(r_fail.get("runId").as_int(0) == 9001);
+            CHECK(r_fail.get("runConclusion").as_string_or("") == "failure");
+            CHECK(r_fail.get("diagnostics").get("errorCount").as_int(0) >= 2);
+            CHECK(srv31.gh_blob_calls.load() >= 3);
+
+            // 7b. Passing cloud compile with artifact download: follows 302 artifact redirect and saves zip to workspace!
+            srv31.gh_should_fail_build.store(false);
+            srv31.gh_run_polls.store(0);
+            Json cc_pass = Json::object();
+            cc_pass.set("cmd", "github_cloud_compile");
+            cc_pass.set("action", "sync_and_compile");
+            cc_pass.set("downloadArtifacts", true);
+            cc_pass.set("pollIntervalMs", 50);
+            Json r_pass = call31(cc_pass);
+            CHECK(r_pass.get("ok").as_bool(false));
+            CHECK(r_pass.get("runConclusion").as_string_or("") == "success");
+            CHECK(r_pass.get("artifacts").size() == 1);
+            std::filesystem::path saved_art = tmp_v31 / "dist" / "github-artifacts" / "dustcode-build-output.zip";
+            CHECK(std::filesystem::exists(saved_art));
+
+            // 7c. Native bridge analyze_project, parse_diagnostics, and get_task_checkpoint
+            Json ap = Json::object(); ap.set("cmd", "analyze_project");
+            CHECK(call31(ap).get("ok").as_bool(false));
+            Json pd = Json::object(); pd.set("cmd", "parse_diagnostics"); pd.set("output", "src/a.cpp:10:2: error: expected ';'"); pd.set("exitCode", 1);
+            CHECK(call31(pd).get("diagnostics").get("errorCount").as_int(0) == 1);
+            Json gcp = Json::object(); gcp.set("cmd", "get_task_checkpoint");
+            CHECK(call31(gcp).get("hasCheckpoint").as_bool(false));
+
+            dc_destroy(h31);
+        }
+        srv31.stop();
+        std::filesystem::remove_all(tmp_v31, ec31);
     }
 
     std::cout << "DustCode test summary: " << g_passed << " passed, " << g_failed << " failed.\n";

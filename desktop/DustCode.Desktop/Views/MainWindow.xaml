@@ -407,6 +407,11 @@
                                 <Border Background="#162A24" BorderBrush="#10B981" BorderThickness="1" CornerRadius="10" Padding="7,1" Margin="0,0,8,0">
                                     <TextBlock Text="{Binding AutonomyBadgeText}" FontSize="9.5" FontWeight="Bold" Foreground="{StaticResource AccentGreen}" />
                                 </Border>
+                                <Border Background="#132238" BorderBrush="#3B82F6" BorderThickness="1" CornerRadius="10" Padding="7,1" Margin="0,0,6,0">
+                                    <TextBlock Text="{Binding CodingPhaseLabel}" FontSize="9.5" FontWeight="Bold" Foreground="{StaticResource AccentBlue}" />
+                                </Border>
+                                <Button Content="{Binding DiagnosticsBadgeText}" Style="{StaticResource ChipButton}" FontSize="9.5" Padding="7,1" Margin="0,0,8,0"
+                                        Click="BtnOpenChecksTab_Click" ToolTip="Open Checks, Diagnostics, Local Verify &amp; GitHub Cloud Compile tab" />
                                 <TextBlock Text="{Binding ActiveConversationTitle}" FontSize="12" FontWeight="SemiBold"
                                            Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="260" />
                                 <Button Content="Rename" Style="{StaticResource ChipButton}" FontSize="10" Padding="7,2" Margin="8,0,4,0" Click="BtnRenameConv_Click" />
@@ -688,6 +693,8 @@
                             <Button Content="Fix Bugs" Style="{StaticResource ChipButton}" Margin="0,0,5,3" Click="BtnQuickChip_Click" Tag="Inspect the workspace, find bugs or failing tests, fix them cleanly, build, and verify all tests pass." />
                             <Button Content="Write Tests" Style="{StaticResource ChipButton}" Margin="0,0,5,3" Click="BtnQuickChip_Click" Tag="Write comprehensive unit and edge-case tests for the recent changes and run the full test suite." />
                             <Button Content="Review Diff" Style="{StaticResource ChipButton}" Margin="0,0,5,3" Click="BtnQuickChip_Click" Tag="Review the current git diff for correctness, security, memory safety, and regressions." />
+                            <Button Content="Build &amp; Check" Style="{StaticResource ChipButton}" Margin="0,0,5,3" Click="BtnVerifyProject_Click" />
+                            <Button Content="GitHub Compile" Style="{StaticResource ChipButton}" Margin="0,0,5,3" Click="BtnQuickChip_Click" Tag="Compile and test this project on GitHub Actions using github_cloud_compile, parse any compiler errors, fix them, and re-compile until green." />
                             <Button Content="Credits" Style="{StaticResource ChipButton}" Margin="0,0,5,3" Click="BtnOpenCreditsTab_Click" />
                         </WrapPanel>
 
@@ -767,7 +774,7 @@
                                     <Button Content="Save" Style="{StaticResource SuccessButton}" Padding="10,4" FontSize="11" Click="BtnSaveFile_Click" />
                                 </StackPanel>
                             </Grid>
-                            <TextBox Grid.Row="2" Text="{Binding EditorContent, UpdateSourceTrigger=PropertyChanged}"
+                            <TextBox x:Name="TxtCodeEditor" Grid.Row="2" Text="{Binding EditorContent, UpdateSourceTrigger=PropertyChanged}"
                                      Style="{StaticResource DarkTextBox}" AcceptsReturn="True" AcceptsTab="True"
                                      FontFamily="Consolas" FontSize="12" TextWrapping="NoWrap"
                                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" />
@@ -858,6 +865,123 @@
                         </Grid>
                     </TabItem>
 
+                    <!-- Workbench Tab: Local Coding Engine Checks, Diagnostics & GitHub Cloud Compile -->
+                    <TabItem Header="Checks">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,6,0,0">
+                            <StackPanel>
+                                <!-- Action Strip -->
+                                <WrapPanel Margin="0,0,0,8">
+                                    <Button Content="Build &amp; Verify" Style="{StaticResource PrimaryButton}" FontSize="10.5" Padding="9,4" Margin="0,0,5,4" Click="BtnVerifyProject_Click" />
+                                    <Button Content="Compile on GitHub" Style="{StaticResource SuccessButton}" FontSize="10.5" Padding="9,4" Margin="0,0,5,4" Click="BtnGitHubCloudCompile_Click" ToolTip="Sync local source to GitHub Actions, compile remotely, and parse errors" />
+                                    <Button Content="Analyze Repo" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="9,4" Margin="0,0,5,4" Click="BtnAnalyzeProject_Click" />
+                                    <Button Content="Rollback Turn" Style="{StaticResource DangerButton}" FontSize="10.5" Padding="9,4" Margin="0,0,5,4" Click="BtnRollbackTurn_Click" />
+                                </WrapPanel>
+
+                                <!-- Structured Verification Summary -->
+                                <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}"
+                                        BorderThickness="1" CornerRadius="8" Padding="9" Margin="0,0,0,8">
+                                    <StackPanel>
+                                        <Grid Margin="0,0,0,4">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="Verification Summary" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource AccentGreen}" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Column="1" Text="{Binding CodingPhaseLabel}" FontSize="10" FontWeight="Bold" Foreground="{StaticResource AccentBlue}" VerticalAlignment="Center" />
+                                        </Grid>
+                                        <TextBlock Text="{Binding VerifBuildStatus, StringFormat='Build: {0}'}" FontFamily="Consolas" FontSize="10.5" Foreground="{StaticResource TextPrimary}" />
+                                        <TextBlock Text="{Binding VerifFocusedTests, StringFormat='Focused tests: {0}'}" FontFamily="Consolas" FontSize="10.5" Foreground="{StaticResource TextSecondary}" />
+                                        <TextBlock Text="{Binding VerifFullTests, StringFormat='Full tests: {0}'}" FontFamily="Consolas" FontSize="10.5" Foreground="{StaticResource TextSecondary}" />
+                                        <TextBlock Text="{Binding VerifStaticCheck, StringFormat='Static/Sanitizer: {0}'}" FontFamily="Consolas" FontSize="10.5" Foreground="{StaticResource TextSecondary}" />
+                                        <TextBlock Text="{Binding VerifCloudBuild, StringFormat='GitHub Cloud Build: {0}'}" FontFamily="Consolas" FontSize="10.5" Foreground="{StaticResource AccentAmber}" />
+                                        <TextBlock Text="{Binding VerifFailureLayer, StringFormat='Failure layer: {0}'}" FontFamily="Consolas" FontSize="10.5" Foreground="{StaticResource TextMuted}" />
+                                        <TextBlock Text="{Binding VerifLoopWarning}" FontSize="10.5" Foreground="{StaticResource AccentRed}" TextWrapping="Wrap" Margin="0,4,0,0"
+                                                   Visibility="{Binding VerifLoopWarning, Converter={StaticResource StrToVis}}" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Structured Clickable Diagnostics -->
+                                <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}"
+                                        BorderThickness="1" CornerRadius="8" Padding="9" Margin="0,0,0,8">
+                                    <StackPanel>
+                                        <Grid Margin="0,0,0,4">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="{Binding DiagnosticsBadgeText, StringFormat='Code Diagnostics ({0})'}" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource AccentRed}" VerticalAlignment="Center" />
+                                            <Button Grid.Column="1" Content="Fix Errors w/ AI" Style="{StaticResource ChipButton}" FontSize="10" Padding="7,2" Click="BtnFixErrorsWithAi_Click" />
+                                        </Grid>
+                                        <ItemsControl ItemsSource="{Binding Diagnostics}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border Background="#0E1523" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="7" Margin="0,0,0,5">
+                                                        <StackPanel>
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                </Grid.ColumnDefinitions>
+                                                                <TextBlock Grid.Column="0" Text="{Binding Header}" FontFamily="Consolas" FontSize="10.5" FontWeight="Bold" Foreground="{StaticResource AccentAmber}" TextWrapping="Wrap" />
+                                                                <Button Grid.Column="1" Content="Jump" Style="{StaticResource ChipButton}" FontSize="9.5" Padding="6,1" Margin="6,0,0,0"
+                                                                        Visibility="{Binding CanOpenFile, Converter={StaticResource BoolToVis}}"
+                                                                        Click="BtnOpenDiagnostic_Click" Tag="{Binding}" />
+                                                            </Grid>
+                                                            <TextBlock Text="{Binding Message}" FontSize="10.5" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                                            <TextBlock Text="{Binding LikelyCause, StringFormat='Cause: {0}'}" FontSize="10" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                                            <TextBlock Text="{Binding SuggestedFix, StringFormat='Fix: {0}'}" FontSize="10" Foreground="{StaticResource AccentGreen}" TextWrapping="Wrap" Margin="0,1,0,0" />
+                                                        </StackPanel>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- GitHub Cloud Compilation Results & Artifacts -->
+                                <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}"
+                                        BorderThickness="1" CornerRadius="8" Padding="9" Margin="0,0,0,8">
+                                    <StackPanel>
+                                        <Grid Margin="0,0,0,4">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="GitHub Cloud Compilation" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource AccentBlue}" VerticalAlignment="Center" />
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                                <Button Content="Download Artifacts" Style="{StaticResource ChipButton}" FontSize="10" Padding="7,2" Margin="0,0,4,0" Click="BtnDownloadCloudArtifacts_Click" />
+                                                <Button Content="Open Run" Style="{StaticResource ChipButton}" FontSize="10" Padding="7,2"
+                                                        Visibility="{Binding HasCloudRunUrl, Converter={StaticResource BoolToVis}}"
+                                                        Click="BtnOpenCloudRun_Click" />
+                                            </StackPanel>
+                                        </Grid>
+                                        <ItemsControl ItemsSource="{Binding CloudArtifacts}" Margin="0,0,0,4">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <TextBlock Text="{Binding Summary}" FontFamily="Consolas" FontSize="10.5" Foreground="{StaticResource AccentGreen}" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <TextBox Text="{Binding CloudCompileOutput, Mode=OneWay}" IsReadOnly="True"
+                                                 Style="{StaticResource DarkTextBox}" FontFamily="Consolas" FontSize="10"
+                                                 AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="160" VerticalScrollBarVisibility="Auto" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Repository Intelligence Summary -->
+                                <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}"
+                                        BorderThickness="1" CornerRadius="8" Padding="9">
+                                    <StackPanel>
+                                        <TextBlock Text="Repository &amp; Toolchain Profile" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4" />
+                                        <TextBox Text="{Binding RepoAnalysisSummary, Mode=OneWay}" IsReadOnly="True"
+                                                 Style="{StaticResource DarkTextBox}" FontFamily="Consolas" FontSize="10"
+                                                 AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="180" VerticalScrollBarVisibility="Auto" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
                     <!-- Workbench Tab 4: Dust.tt Credits, Tokens & Workspace Analytics -->
                     <TabItem Header="Credits">
                         <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,8,0,0">
@@ -913,9 +1037,7 @@
                                             <TextBlock Text="{Binding ConversationAgentWorkCredits, StringFormat='Agent Work: {0:F2} cr   |   '}" FontSize="11" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" />
                                             <TextBlock Text="{Binding ConversationToolCredits, StringFormat='Tools: {0:F2} cr'}" FontSize="11" Foreground="{StaticResource AccentAmber}" VerticalAlignment="Center" />
                                         </WrapPanel>
-                                        <TextBlock Text="Dust 600-Credit Task Checkpoint Gauge:" FontSize="10" Foreground="{StaticResource TextMuted}" Margin="0,0,0,2" />
-                                        <ProgressBar Value="{Binding Checkpoint600Percent, Mode=OneWay}" Minimum="0" Maximum="100" Height="6"
-                                                     Background="#0E1523" Foreground="{StaticResource AccentAmber}" BorderThickness="0" Margin="0,0,0,8" />
+
 
                                         <TextBlock Text="By Model" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,2" />
                                         <ItemsControl ItemsSource="{Binding ConsumptionModels}" Margin="0,0,0,6">
@@ -1096,6 +1218,44 @@
                                         <StackPanel Orientation="Horizontal">
                                             <Button Content="Enable All" Style="{StaticResource SuccessButton}" FontSize="10.5" Padding="8,3" Margin="0,0,6,0" Click="BtnGitHubEnableAll_Click" />
                                             <Button Content="Disable All" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,3" Click="BtnGitHubDisableAll_Click" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- GitHub Cloud Compilation & Smart Model Routing -->
+                                <Border Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}"
+                                        BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,8">
+                                    <StackPanel>
+                                        <TextBlock Text="GitHub Cloud Compilation (No Local Compiler Needed)" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource AccentBlue}" />
+                                        <TextBlock Text="Compile on GitHub Actions directly via HTTPS API when your PC does not have MSVC, GCC, .NET, Rust, or Android toolchains installed. Commands run with NO forced timeout."
+                                                   FontSize="10" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,2,0,6" />
+                                        <TextBlock Text="{Binding GitHubTokenStatusText}" FontSize="10" Foreground="{StaticResource AccentGreen}" Margin="0,0,0,4" />
+                                        <TextBlock Text="GitHub Token (PAT with repo + workflow scopes, DPAPI encrypted):" FontSize="10" Foreground="{StaticResource TextSecondary}" />
+                                        <PasswordBox x:Name="PwdGitHubToken" Background="{StaticResource BgInput}" Foreground="{StaticResource TextPrimary}"
+                                                     BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" Padding="6,4" Margin="0,2,0,6" />
+                                        <TextBlock Text="Default Repository (owner/repo, blank = auto-detect from .git/config):" FontSize="10" Foreground="{StaticResource TextSecondary}" />
+                                        <TextBox Text="{Binding GitHubCompileRepo, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource DarkTextBox}" FontSize="11" Margin="0,2,0,6" />
+                                        <Grid Margin="0,0,0,6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="8" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="Build Branch:" FontSize="10" Foreground="{StaticResource TextSecondary}" />
+                                                <TextBox Text="{Binding GitHubCompileBranch, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource DarkTextBox}" FontSize="11" Margin="0,2,0,0" />
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="Workflow (blank = auto):" FontSize="10" Foreground="{StaticResource TextSecondary}" />
+                                                <TextBox Text="{Binding GitHubCompileWorkflow, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource DarkTextBox}" FontSize="11" Margin="0,2,0,0" />
+                                            </StackPanel>
+                                        </Grid>
+                                        <CheckBox Content="Auto-Route Reasoning Effort (Fast / Coding / Deep)" IsChecked="{Binding AutoRouteModels}"
+                                                  Foreground="{StaticResource TextPrimary}" FontSize="10.5" Margin="0,0,0,6" />
+                                        <StackPanel Orientation="Horizontal">
+                                            <Button Content="Save Cloud Settings" Style="{StaticResource PrimaryButton}" FontSize="10.5" Padding="9,4" Margin="0,0,6,0" Click="BtnSaveCloudConfig_Click" />
+                                            <Button Content="Clear Token" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,4" Margin="0,0,6,0" Click="BtnClearGitHubToken_Click" />
+                                            <Button Content="Test Detect" Style="{StaticResource SecondaryButton}" FontSize="10.5" Padding="8,4" Click="BtnDetectCloudCompile_Click" />
                                         </StackPanel>
                                     </StackPanel>
                                 </Border>

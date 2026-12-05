@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(dustcode VERSION 3.0.0 LANGUAGES CXX)
+project(dustcode VERSION 3.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,6 +18,8 @@ set(DUSTCODE_CORE_SOURCES
     src/oauth.cpp
     src/dust_api.cpp
     src/os_sandbox.cpp
+    src/coding_engine.cpp
+    src/github_cloud_compile.cpp
     src/local_tools.cpp
     src/mcp_bridge.cpp
     src/tool_loop.cpp

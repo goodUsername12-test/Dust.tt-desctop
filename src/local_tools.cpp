@@ -473,7 +473,7 @@ LocalToolExecutor::LocalToolExecutor(std::filesystem::path workspace_root,
       filesystem_scope_(allow_outside_workspace ? FilesystemScope::FullPc : scope),
       sandbox_policy_(allow_outside_workspace ? SandboxPolicy::FullAccess : sandbox_policy),
       allow_outside_workspace_(allow_outside_workspace || scope == FilesystemScope::FullPc),
-      default_timeout_sec_(std::clamp(default_timeout_sec, 5, 600)),
+      default_timeout_sec_(std::max(0, default_timeout_sec)),
       bg_manager_(std::make_unique<BackgroundProcessManager>()) {
     std::error_code ec;
     auto canon = std::filesystem::weakly_canonical(workspace_root, ec);
@@ -496,9 +496,66 @@ void LocalToolExecutor::set_approval_callback(ApprovalCallback cb) {
     approval_cb_ = std::move(cb);
 }
 
+Json VerificationSummary::to_json() const {
+    Json j = Json::object();
+    j.set("codeChanged", code_changed);
+    j.set("buildOk", build_ok);
+    j.set("buildStatus", build_status);
+    j.set("focusedTestsStatus", focused_tests_status);
+    j.set("fullTestsStatus", full_tests_status);
+    j.set("staticCheckStatus", static_check_status);
+    j.set("cloudBuildStatus", cloud_build_status);
+    j.set("phase", phase);
+    j.set("loopWarning", loop_warning);
+    j.set("diagnostics", diagnostics.to_json());
+    return j;
+}
+
 void LocalToolExecutor::set_todo_callback(TodoCallback cb) {
     std::lock_guard<std::mutex> lock(mutex_);
     todo_cb_ = std::move(cb);
+}
+
+void LocalToolExecutor::set_diagnostics_callback(DiagnosticsCallback cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    diagnostics_cb_ = std::move(cb);
+}
+
+void LocalToolExecutor::set_cloud_compile_config(AppConfig cfg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cloud_compile_cfg_ = std::move(cfg);
+}
+
+AppConfig LocalToolExecutor::cloud_compile_config() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cloud_compile_cfg_;
+}
+
+void LocalToolExecutor::publish_verification(const VerificationSummary& v) {
+    DiagnosticsCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        latest_verification_ = v;
+        cb = diagnostics_cb_;
+    }
+    if (cb) cb(v);
+}
+
+VerificationSummary LocalToolExecutor::latest_verification() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return latest_verification_;
+}
+
+void LocalToolExecutor::set_coding_phase(const std::string& phase) {
+    VerificationSummary snap;
+    DiagnosticsCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        latest_verification_.phase = phase;
+        snap = latest_verification_;
+        cb = diagnostics_cb_;
+    }
+    if (cb) cb(snap);
 }
 
 void LocalToolExecutor::set_approval_mode(ApprovalMode mode) {
@@ -700,12 +757,86 @@ void LocalToolExecutor::push_undo_snapshot(const std::filesystem::path& target,
         undo_history_.erase(undo_history_.begin());
     }
     FileUndoSnapshot snap;
+    snap.transaction_id = active_tx_id_;
+    snap.transaction_label = active_tx_label_;
     snap.path = target.string();
     snap.previous_content = previous_content;
     snap.had_previous_file = had_previous_file;
     snap.timestamp = audit_timestamp_now();
     snap.source_tool = source_tool;
     undo_history_.push_back(std::move(snap));
+    latest_verification_.code_changed = true;
+}
+
+uint64_t LocalToolExecutor::begin_edit_transaction(std::string label) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++active_tx_id_;
+    active_tx_label_ = label.empty() ? "turn" : std::move(label);
+    return active_tx_id_;
+}
+
+std::vector<std::string> LocalToolExecutor::current_transaction_modified_files() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    for (const auto& sn : undo_history_) {
+        if (sn.transaction_id == active_tx_id_ && seen.insert(sn.path).second) {
+            out.push_back(sn.path);
+        }
+    }
+    return out;
+}
+
+bool LocalToolExecutor::rollback_last_edit_transaction(std::string& message_out,
+                                                       std::vector<std::string>* reverted_paths_out) {
+    std::vector<FileUndoSnapshot> batch;
+    uint64_t target_tx = 0;
+    std::string tx_label;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (undo_history_.empty()) {
+            message_out = "No edit transactions recorded in this session.";
+            return false;
+        }
+        target_tx = undo_history_.back().transaction_id;
+        tx_label = undo_history_.back().transaction_label;
+        while (!undo_history_.empty() && undo_history_.back().transaction_id == target_tx) {
+            batch.push_back(std::move(undo_history_.back()));
+            undo_history_.pop_back();
+        }
+    }
+
+    int ok_count = 0;
+    int fail_count = 0;
+    std::ostringstream oss;
+    for (const auto& snap : batch) {
+        std::string err;
+        std::filesystem::path target(snap.path);
+        if (snap.had_previous_file) {
+            if (write_file_atomic(target, snap.previous_content, err)) {
+                ++ok_count;
+                if (reverted_paths_out) reverted_paths_out->push_back(snap.path);
+            } else {
+                ++fail_count;
+                oss << "Failed restoring " << snap.path << ": " << err << "\n";
+            }
+        } else {
+            std::error_code ec;
+            std::filesystem::remove(target, ec);
+            if (!ec || !std::filesystem::exists(target, ec)) {
+                ++ok_count;
+                if (reverted_paths_out) reverted_paths_out->push_back(snap.path);
+            } else {
+                ++fail_count;
+                oss << "Failed deleting created file " << snap.path << ": " << ec.message() << "\n";
+            }
+        }
+    }
+    oss << "Rolled back transaction #" << target_tx << " (" << tx_label << "): "
+        << ok_count << " edit(s) reverted"
+        << (fail_count > 0 ? (", " + std::to_string(fail_count) + " error(s)") : "") << ".";
+    message_out = oss.str();
+    return fail_count == 0;
 }
 
 std::vector<FileUndoSnapshot> LocalToolExecutor::file_undo_history() const {
@@ -1263,6 +1394,11 @@ ToolExecutionResult LocalToolExecutor::execute(const std::string& tool_name,
         else if (tool_name == "todo_write") res = tool_todo_write(args);
         else if (tool_name == "todo_read") res = tool_todo_read(args);
         else if (tool_name == "get_project_info") res = tool_get_project_info(args);
+        else if (tool_name == "analyze_project") res = tool_analyze_project(args);
+        else if (tool_name == "verify_project") res = tool_verify_project(args, cancel_flag);
+        else if (tool_name == "parse_errors") res = tool_parse_errors(args);
+        else if (tool_name == "github_cloud_compile") res = tool_github_cloud_compile(args, cancel_flag);
+        else if (tool_name == "rollback_edits") res = tool_rollback_edits(args);
         else {
             res.ok = false;
             res.output = "Unknown local tool: " + tool_name;
@@ -2466,7 +2602,12 @@ ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::a
     }
     std::string raw_cwd = args.get("cwd").as_string_or(".");
     std::string shell_pref = to_lower_copy(args.get("shell").as_string_or("cmd"));
-    int timeout_sec = static_cast<int>(std::clamp<int64_t>(args.get("timeout_sec").as_int(default_timeout_sec_), 1, 600));
+    int timeout_sec = 0;  // No forced command timeout; runs until completion or user Cancel/Esc
+    if (args.contains("timeout_sec") && args.get("timeout_sec").as_int(0) > 0) {
+        timeout_sec = static_cast<int>(args.get("timeout_sec").as_int(0));
+    } else if (default_timeout_sec_ > 0) {
+        timeout_sec = default_timeout_sec_;
+    }
 
     std::filesystem::path cwd;
     std::string err;
@@ -2488,7 +2629,7 @@ ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::a
     req.summary = (risk.blocks_auto_approval ? ("[CRITICAL RISK: " + risk.reason + "] ") : "") +
                   "Run " + shell_pref + " command in " + cwd.string() +
                   " [sandbox: " + sandbox_policy_to_string(sandbox_policy()) +
-                  ", timeout " + std::to_string(timeout_sec) + "s]" +
+                  (timeout_sec > 0 ? (", timeout " + std::to_string(timeout_sec) + "s]") : ", no timeout]") +
                   (!risk.reason.empty() && !risk.blocks_auto_approval ? (" (" + risk.reason + ")") : "");
     req.preview_diff_or_cmd = "$ " + command;
     req.is_mutating = true;
@@ -2506,6 +2647,22 @@ ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::a
     SandboxCommandSpec spec = make_sandbox_spec(command, cwd, shell_pref, timeout_sec, false);
     SandboxExecResult sr = run_sandboxed_command(spec, cancel_flag, kMaxCommandOutputBytes);
 
+    DiagnosticsReport diag = parse_build_and_test_diagnostics(sr.output, sr.exit_code, workspace_root());
+    LoopTracker::LoopStatus loop_st;
+    if (sr.exit_code != 0 || diag.error_count > 0 || diag.test_failure_count > 0) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            loop_st = loop_tracker_.record_outcome(false, diag.error_signature, diag.error_count + diag.test_failure_count);
+            latest_verification_.diagnostics = diag;
+            latest_verification_.loop_warning = loop_st.warning;
+            latest_verification_.phase = loop_st.repeated_failure ? "blocked" : "fixing";
+        }
+        publish_verification(latest_verification());
+    } else if (sr.ok && sr.exit_code == 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        loop_tracker_.reset();
+    }
+
     std::ostringstream oss;
     if (sr.fail_closed) {
         oss << "[SANDBOX FAIL-CLOSED]\n";
@@ -2517,12 +2674,15 @@ ToolExecutionResult LocalToolExecutor::tool_run_command(const Json& args, std::a
     oss << "sandbox: " << sr.backend << " (" << sandbox_policy_to_string(spec.policy) << ")"
         << (!sr.isolation_summary.empty() ? (" [" + sr.isolation_summary + "]") : "") << "\n";
     oss << "exit_code: " << sr.exit_code << "\n";
-    if (!sr.output.empty()) {
-        if (sr.output.size() > kMaxOutputChars) {
-            oss << sr.output.substr(0, kMaxOutputChars) << "\n... [output truncated]";
-        } else {
-            oss << sr.output;
+    if (sr.exit_code != 0 || diag.error_count > 0 || diag.test_failure_count > 0) {
+        oss << "\n[Structured Diagnostics]\n" << diag.format_for_agent(15);
+        if (loop_st.repeated_failure) {
+            oss << "[Loop Protection] " << loop_st.warning << "\n";
         }
+        oss << "\n";
+    }
+    if (!sr.output.empty()) {
+        oss << compact_tool_output(sr.output, (sr.exit_code != 0 ? &diag : nullptr), kMaxOutputChars);
     }
     res.ok = sr.ok;
     res.output = oss.str();
@@ -2568,7 +2728,7 @@ ToolExecutionResult LocalToolExecutor::tool_start_background_command(const Json&
         return res;
     }
 
-    SandboxCommandSpec spec = make_sandbox_spec(command, cwd, shell_pref, 600, false);
+    SandboxCommandSpec spec = make_sandbox_spec(command, cwd, shell_pref, 0, false);
     std::string start_err, backend;
     std::string jid = bg_manager_->start_job(spec, start_err, backend);
     if (jid.empty()) {
@@ -3170,6 +3330,310 @@ ToolExecutionResult LocalToolExecutor::tool_get_project_info(const Json&) {
     return res;
 }
 
+ToolExecutionResult LocalToolExecutor::tool_analyze_project(const Json& args) {
+    ToolExecutionResult res;
+    set_coding_phase("indexing");
+    size_t max_files = static_cast<size_t>(std::clamp<int64_t>(args.get("max_files").as_int(4000), 100, 20000));
+    size_t max_symbols = static_cast<size_t>(std::clamp<int64_t>(args.get("max_symbols").as_int(120), 10, 500));
+    RepoProfile prof = analyze_repository(workspace_root(), max_files, max_symbols);
+    res.ok = true;
+    std::ostringstream oss;
+    oss << prof.format_summary() << "\nJSON:\n" << prof.to_json().dump(2);
+    res.output = oss.str();
+    set_coding_phase("idle");
+    return res;
+}
+
+ToolExecutionResult LocalToolExecutor::tool_parse_errors(const Json& args) {
+    ToolExecutionResult res;
+    std::string raw_text = args.get("output").as_string_or("");
+    int exit_code = static_cast<int>(args.get("exit_code").as_int(1));
+    if (raw_text.empty()) {
+        res.output = "Missing required argument: output";
+        return res;
+    }
+    DiagnosticsReport rep = parse_build_and_test_diagnostics(raw_text, exit_code, workspace_root());
+    VerificationSummary v = latest_verification();
+    v.diagnostics = rep;
+    publish_verification(v);
+    res.ok = true;
+    res.output = rep.format_for_agent(30) + "\nJSON:\n" + rep.to_json().dump(2);
+    return res;
+}
+
+ToolExecutionResult LocalToolExecutor::tool_verify_project(const Json& args, std::atomic<bool>* cancel_flag) {
+    ToolExecutionResult res;
+    RepoProfile prof = analyze_repository(workspace_root(), 3000, 60);
+
+    std::string build_cmd = args.get("build_command").as_string_or(prof.recommended_build_cmd);
+    std::string focused_cmd = args.get("focused_test_command").as_string_or("");
+    std::string full_test_cmd = args.get("test_command").as_string_or(prof.recommended_full_test_cmd);
+    std::string static_cmd = args.get("static_check_command").as_string_or("");
+    bool run_tests = args.get("run_tests").as_bool(true);
+    bool run_static = args.get("run_static_checks").as_bool(false);
+    if (run_static && static_cmd.empty()) static_cmd = prof.recommended_static_check_cmd;
+    std::string shell_pref = to_lower_copy(args.get("shell").as_string_or("cmd"));
+
+    VerificationSummary vs = latest_verification();
+    vs.code_changed = !file_undo_history().empty() || vs.code_changed;
+    vs.build_status = "running";
+    vs.focused_tests_status = "not_run";
+    vs.full_tests_status = "not_run";
+    vs.static_check_status = "not_run";
+    vs.loop_warning.clear();
+    vs.phase = "building";
+    publish_verification(vs);
+
+    if (prof.github_cloud_compile_recommended && args.get("build_command").as_string_or("").empty()) {
+        DiagnosticsReport miss;
+        miss.failure.layer = "missing_compiler";
+        miss.failure.missing_local_compiler = true;
+        miss.failure.suggest_github_cloud_compile = true;
+        miss.failure.summary = "Required local compiler (" + prof.missing_compiler_name + ") is not installed on this PC.";
+        miss.failure.recommended_action = "Call github_cloud_compile(action=\"sync_and_compile\") to compile and test this project on GitHub Actions.";
+        miss.compact_summary = "missing_compiler: " + prof.missing_compiler_name;
+        vs.build_ok = false;
+        vs.build_status = "missing_compiler (" + prof.missing_compiler_name + ")";
+        vs.phase = "blocked";
+        vs.diagnostics = miss;
+        publish_verification(vs);
+
+        res.ok = false;
+        res.output = "Local compiler missing for " + prof.primary_build_system + " (" + prof.missing_compiler_name + ").\n" +
+                     miss.format_for_agent(10) +
+                     "\nUse github_cloud_compile(action=\"sync_and_compile\") to compile on GitHub Actions instead.";
+        return res;
+    }
+
+    if (build_cmd.empty() && full_test_cmd.empty()) {
+        vs.phase = "idle";
+        vs.build_status = "no_build_system";
+        publish_verification(vs);
+        res.ok = false;
+        res.output = "No build or test command detected for workspace '" + workspace_root().string() +
+                     "'. Pass build_command / test_command explicitly.";
+        return res;
+    }
+
+    std::ostringstream log;
+    auto run_step = [&](const std::string& label, const std::string& cmd,
+                        std::string& step_status, DiagnosticsReport& diag_out) -> bool {
+        if (cmd.empty()) return true;
+        CommandRiskReport crisk = classify_command_risk(cmd, sandbox_policy());
+        ToolApprovalRequest req;
+        req.tool_name = "verify_project";
+        req.risk_level = command_risk_level_to_string(crisk.level);
+        req.requires_explicit_confirm = crisk.blocks_auto_approval;
+        req.summary = "Verify project [" + label + "]: " + cmd + " [no timeout]";
+        req.preview_diff_or_cmd = "$ " + cmd;
+        req.is_mutating = true;
+        if (!check_approval(req)) {
+            res.denied = true;
+            step_status = "denied";
+            log << "[" << label << "] Denied by approval/sandbox policy.\n";
+            return false;
+        }
+        SandboxCommandSpec sp = make_sandbox_spec(cmd, workspace_root(), shell_pref, 0, false);
+        SandboxExecResult sr = run_sandboxed_command(sp, cancel_flag, kMaxCommandOutputBytes);
+        diag_out = parse_build_and_test_diagnostics(sr.output, sr.exit_code, workspace_root());
+        if (sr.cancelled) {
+            step_status = "cancelled";
+            log << "[" << label << "] Cancelled by user.\n";
+            return false;
+        }
+        if (!sr.ok || sr.exit_code != 0) {
+            step_status = "failed (exit " + std::to_string(sr.exit_code) + ", " +
+                          std::to_string(diag_out.error_count) + " err, " +
+                          std::to_string(diag_out.test_failure_count) + " test fail)";
+            log << "[" << label << "] FAILED (exit " << sr.exit_code << "):\n"
+                << diag_out.format_for_agent(15) << "\n"
+                << compact_tool_output(sr.output, &diag_out, 6000) << "\n";
+            return false;
+        }
+        step_status = "passed (" + std::to_string(diag_out.warning_count) + " warnings)";
+        log << "[" << label << "] PASSED (exit 0, " << diag_out.warning_count << " warnings)\n";
+        return true;
+    };
+
+    DiagnosticsReport active_diag;
+    bool all_ok = true;
+
+    if (!build_cmd.empty()) {
+        all_ok = run_step("build", build_cmd, vs.build_status, active_diag);
+        vs.build_ok = all_ok;
+    } else {
+        vs.build_ok = true;
+        vs.build_status = "skipped";
+    }
+
+    if (all_ok && run_tests && !focused_cmd.empty()) {
+        vs.phase = "testing";
+        publish_verification(vs);
+        all_ok = run_step("focused_tests", focused_cmd, vs.focused_tests_status, active_diag);
+    }
+
+    if (all_ok && run_tests && !full_test_cmd.empty() && full_test_cmd != build_cmd && full_test_cmd != focused_cmd) {
+        vs.phase = "testing";
+        publish_verification(vs);
+        all_ok = run_step("full_tests", full_test_cmd, vs.full_tests_status, active_diag);
+    }
+
+    if (all_ok && run_static && !static_cmd.empty()) {
+        vs.phase = "testing";
+        publish_verification(vs);
+        all_ok = run_step("static_check", static_cmd, vs.static_check_status, active_diag);
+    }
+
+    vs.diagnostics = active_diag;
+    if (!all_ok) {
+        LoopTracker::LoopStatus ls;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ls = loop_tracker_.record_outcome(false, active_diag.error_signature,
+                                              active_diag.error_count + active_diag.test_failure_count);
+        }
+        vs.loop_warning = ls.warning;
+        vs.phase = (ls.repeated_failure || active_diag.failure.missing_local_compiler) ? "blocked" : "fixing";
+        if (ls.repeated_failure) {
+            log << "\n[Loop Protection] " << ls.warning << "\n";
+        }
+    } else {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            loop_tracker_.reset();
+        }
+        vs.phase = "verified";
+    }
+    publish_verification(vs);
+
+    std::ostringstream out;
+    out << "Verification Summary:\n"
+        << "- Code changed: " << (vs.code_changed ? "yes" : "no") << "\n"
+        << "- Build: " << vs.build_status << "\n"
+        << "- Focused tests: " << vs.focused_tests_status << "\n"
+        << "- Full tests: " << vs.full_tests_status << "\n"
+        << "- Static/sanitizer checks: " << vs.static_check_status << "\n"
+        << "- Failure layer: " << vs.diagnostics.failure.layer << "\n"
+        << "- Status: " << vs.phase << "\n\n"
+        << log.str();
+    res.ok = all_ok;
+    res.output = out.str();
+    return res;
+}
+
+ToolExecutionResult LocalToolExecutor::tool_github_cloud_compile(const Json& args, std::atomic<bool>* cancel_flag) {
+    ToolExecutionResult res;
+    std::string action = to_lower_copy(args.get("action").as_string_or("sync_and_compile"));
+    bool is_read_only = (action == "detect" || action == "status");
+
+    GitHubAutomationConfig gh = github_automation();
+    const bool unrestricted = (approval_mode() == ApprovalMode::UnrestrictedAuto);
+    bool auto_allowed = unrestricted || is_read_only ||
+                        (gh.enabled && gh.auto_approve_workflows);
+
+    if (!auto_allowed) {
+        ToolApprovalRequest req;
+        req.tool_name = "github_cloud_compile";
+        req.risk_level = "network";
+        req.is_mutating = true;
+        std::string cfg_repo = cloud_compile_config().github_compile_repo;
+        req.summary = "GitHub Cloud Compile (" + action + ") on " +
+                      args.get("repo").as_string_or(cfg_repo.empty() ? "auto-detected repo" : cfg_repo);
+        req.preview_diff_or_cmd = "github_cloud_compile action=" + action +
+                                  " branch=" + args.get("branch").as_string_or(cloud_compile_config().github_compile_branch);
+        if (!check_approval(req)) {
+            res.denied = true;
+            res.output = "GitHub Cloud Compile requires approval (or enable GitHub Automation -> Workflows in Settings).";
+            return res;
+        }
+    }
+
+    CloudCompileRequest cr;
+    cr.action = action;
+    cr.repo = args.get("repo").as_string_or("");
+    cr.branch = args.get("branch").as_string_or("");
+    cr.workflow = args.get("workflow").as_string_or("");
+    cr.runner_os = args.get("runner_os").as_string_or("windows-latest");
+    cr.build_command = args.get("build_command").as_string_or("");
+    cr.test_command = args.get("test_command").as_string_or("");
+    cr.artifact_path = args.get("artifact_path").as_string_or("");
+    cr.commit_message = args.get("commit_message").as_string_or("");
+    cr.ensure_workflow = args.get("ensure_workflow").as_bool(true);
+    cr.wait_for_completion = args.get("wait_for_completion").as_bool(true);
+    cr.download_artifacts = args.get("download_artifacts").as_bool(false);
+    cr.run_id = args.get("run_id").as_int(0);
+    cr.artifact_id = args.get("artifact_id").as_int(0);
+    cr.artifact_name = args.get("artifact_name").as_string_or("");
+    cr.output_dir = args.get("output_dir").as_string_or("");
+    if (args.contains("poll_interval_ms")) {
+        cr.poll_interval_ms = static_cast<int>(args.get("poll_interval_ms").as_int(5000));
+    }
+
+    VerificationSummary vs = latest_verification();
+    if (!is_read_only) {
+        vs.phase = "cloud_building";
+        vs.cloud_build_status = "running (" + action + ")";
+        publish_verification(vs);
+    }
+
+    GitHubCloudCompiler compiler(cloud_compile_config(), workspace_root());
+    CloudCompileResult ccr = compiler.execute(cr, cancel_flag, nullptr);
+
+    if (!is_read_only || ccr.diagnostics.error_count > 0 || ccr.run_id > 0) {
+        vs.cloud_build_status = ccr.ok
+                                    ? ("passed (Run #" + std::to_string(ccr.run_id) + ")")
+                                    : ("failed: " + (ccr.error.empty() ? ccr.run_conclusion : ccr.error));
+        if (ccr.diagnostics.error_count > 0 || ccr.diagnostics.test_failure_count > 0) {
+            vs.diagnostics = ccr.diagnostics;
+        }
+        vs.build_ok = ccr.ok;
+        vs.phase = ccr.ok ? "verified" : "fixing";
+        publish_verification(vs);
+    }
+
+    res.ok = ccr.ok;
+    res.output = ccr.format_for_agent();
+    return res;
+}
+
+ToolExecutionResult LocalToolExecutor::tool_rollback_edits(const Json& args) {
+    ToolExecutionResult res;
+    std::string mode = to_lower_copy(args.get("mode").as_string_or("last_turn"));
+    if (mode == "list") {
+        auto hist = file_undo_history();
+        std::ostringstream oss;
+        oss << "Recorded edit snapshots (" << hist.size() << "):\n";
+        for (const auto& sn : hist) {
+            oss << "- tx#" << sn.transaction_id << " (" << sn.transaction_label << ") "
+                << sn.source_tool << " -> " << sn.path
+                << (sn.had_previous_file ? " [modified]" : " [created]") << " at " << sn.timestamp << "\n";
+        }
+        if (auto cp = load_task_checkpoint(workspace_root())) {
+            oss << "\nSaved Task Checkpoint:\n" << cp->to_json().dump(2) << "\n";
+        }
+        res.ok = true;
+        res.output = oss.str();
+        return res;
+    }
+
+    ToolApprovalRequest req;
+    req.tool_name = "rollback_edits";
+    req.summary = "Rollback all file edits from the last transaction";
+    req.preview_diff_or_cmd = "Revert last edit transaction in " + workspace_root().string();
+    req.is_mutating = true;
+    if (!check_approval(req)) {
+        res.denied = true;
+        res.output = "User denied or read-only blocked rollback_edits";
+        return res;
+    }
+
+    std::string msg;
+    std::vector<std::string> paths;
+    res.ok = rollback_last_edit_transaction(msg, &paths);
+    res.output = msg;
+    return res;
+}
+
 Json LocalToolExecutor::mcp_tool_definitions() {
     return mcp_tool_definitions_for_workspace("", FilesystemScope::ProjectOnly, SandboxPolicy::WorkspaceWrite);
 }
@@ -3318,7 +3782,7 @@ Json LocalToolExecutor::mcp_tool_definitions_for_workspace(const std::string& wo
         p.set("command", prop_string("Shell command to execute locally inside the active OS sandbox."));
         p.set("cwd", prop_string("Working directory (default: '.')."));
         p.set("shell", prop_string("Shell on Windows: 'cmd' (default) or 'powershell'."));
-        p.set("timeout_sec", prop_int("Timeout in seconds (default: 60, max: 600)."));
+        p.set("timeout_sec", prop_int("Optional timeout in seconds. Default 0 = no timeout (runs until exit or user Stop/Esc)."));
         tools.push_back(make_tool_def("run_command",
             "Run a build, test, compiler, git, PowerShell, or CMD command inside DustCode's Windows/POSIX OS sandbox." + ctx_note,
             std::move(p), {"command"}));
@@ -3444,6 +3908,66 @@ Json LocalToolExecutor::mcp_tool_definitions_for_workspace(const std::string& wo
         "Read the current structured coding plan items." + ctx_note,
         Json::object(), {}));
 
+    // Local Coding Engine, Diagnostics, Rollback & GitHub Cloud Compile tools (5)
+    {
+        Json p = Json::object();
+        p.set("max_files", prop_int("Maximum files to index (default: 4000)."));
+        p.set("max_symbols", prop_int("Maximum top-level symbols to index (default: 120)."));
+        tools.push_back(make_tool_def("analyze_project",
+            "Fast repository analyzer: detects languages, build systems, local compiler availability vs missing compiler, GitHub remote/workflows, recommended build/test commands, project instructions, and top-level symbol index in one call." + ctx_note,
+            std::move(p), {}));
+    }
+    {
+        Json p = Json::object();
+        p.set("build_command", prop_string("Optional override build command (auto-detected if omitted)."));
+        p.set("focused_test_command", prop_string("Optional focused/fast test command to run before full tests."));
+        p.set("test_command", prop_string("Optional override full test command (auto-detected if omitted)."));
+        p.set("static_check_command", prop_string("Optional static analysis or sanitizer command."));
+        p.set("run_tests", prop_bool("Run tests after build succeeds (default: true)."));
+        p.set("run_static_checks", prop_bool("Also run detected static analysis/sanitizer check (default: false)."));
+        p.set("shell", prop_string("Shell: 'cmd' or 'powershell' (default: 'cmd')."));
+        tools.push_back(make_tool_def("verify_project",
+            "Run the automatic local build -> structured error parse -> focused test -> full test verification loop (with NO forced command timeout). Automatically detects if the local compiler is missing and recommends github_cloud_compile." + ctx_note,
+            std::move(p), {}));
+    }
+    {
+        Json p = Json::object();
+        p.set("output", prop_string("Raw compiler, linker, test runner, XAML, CMake, or sanitizer output to parse."));
+        p.set("exit_code", prop_int("Process exit code (default: 1)."));
+        tools.push_back(make_tool_def("parse_errors",
+            "Parse raw compiler/linker/test/sanitizer output into structured file/line/code/symbol/likelyCause/suggestedFix diagnostics and classify the failure layer." + ctx_note,
+            std::move(p), {"output"}));
+    }
+    {
+        Json p = Json::object();
+        p.set("action", prop_string("Action: 'detect', 'generate_workflow', 'sync_and_compile', 'dispatch', 'status', or 'download_artifact'. Default: 'sync_and_compile'."));
+        p.set("repo", prop_string("GitHub 'owner/repo' (optional; auto-detected from Settings or .git/config)."));
+        p.set("branch", prop_string("Target build branch (default: 'dustcode-cloud-build')."));
+        p.set("workflow", prop_string("Workflow filename (auto-detected or 'dustcode-cloud-build.yml')."));
+        p.set("runner_os", prop_string("Runner OS for generated workflow: 'windows-latest', 'ubuntu-latest', or 'macos-latest'."));
+        p.set("build_command", prop_string("Optional custom build command when auto-generating workflow."));
+        p.set("test_command", prop_string("Optional custom test command when auto-generating workflow."));
+        p.set("artifact_path", prop_string("Optional build output path/glob for uploaded GitHub Actions artifacts."));
+        p.set("commit_message", prop_string("Optional commit message for sync_and_compile."));
+        p.set("ensure_workflow", prop_bool("Auto-generate .github/workflows/dustcode-cloud-build.yml if repo has no workflows (default: true)."));
+        p.set("wait_for_completion", prop_bool("Poll GitHub Actions until the build finishes and parse any compiler errors from failing logs (default: true)."));
+        p.set("download_artifacts", prop_bool("Download compiled artifacts into dist/github-artifacts/ after a successful cloud build (default: false)."));
+        p.set("run_id", prop_int("Optional explicit GitHub Actions run ID for 'status'."));
+        p.set("artifact_id", prop_int("Optional explicit GitHub artifact ID for 'download_artifact'."));
+        p.set("artifact_name", prop_string("Optional artifact name filter."));
+        p.set("output_dir", prop_string("Optional workspace-relative directory for downloaded artifacts (default: 'dist/github-artifacts')."));
+        tools.push_back(make_tool_def("github_cloud_compile",
+            "Compile and test the local workspace remotely on GitHub Actions via pure HTTPS API (works even when the user's PC has NO compiler, git, or gh installed), parse cloud compiler errors automatically, and download build artifacts." + ctx_note,
+            std::move(p), {}));
+    }
+    {
+        Json p = Json::object();
+        p.set("mode", prop_string("'last_turn' to atomically rollback all edits from the latest turn, or 'list' to inspect edit transactions and saved task checkpoint."));
+        tools.push_back(make_tool_def("rollback_edits",
+            "Atomically roll back all file modifications from the latest edit transaction or inspect saved edit/checkpoint state." + ctx_note,
+            std::move(p), {}));
+    }
+
     return tools;
 }
 
@@ -3459,8 +3983,12 @@ std::string LocalToolExecutor::build_mcp_server_instructions() const {
         << "Active OS Sandbox: " << describe_sandbox_status() << ". "
         << "Approval mode: " << approval_mode_to_string(approval_mode()) << ". "
         << "Whenever the user asks about files, folders, drives, code, patches, git, GitHub CLI, builds, toolchains, background tasks, or commands on their PC, "
-        << "USE THESE 28 LOCAL TOOLS (get_project_info, list_drives, list_dir, read_file, read_multiple_files, write_file, edit_file, apply_patch, move_file, delete_file, revert_file, get_file_info, glob_files, grep_search, find_symbol, run_command, start_background_command, get_background_output, stop_background_command, git_status, git_diff, git_log, git_branch, git_commit, github_cli, get_system_info, todo_write, todo_read) "
-        << "instead of Dust cloud conversation/pod file tools like files__list.\n";
+        << "USE THESE 33 LOCAL TOOLS (analyze_project, verify_project, parse_errors, github_cloud_compile, rollback_edits, get_project_info, list_drives, list_dir, read_file, read_multiple_files, write_file, edit_file, apply_patch, move_file, delete_file, revert_file, get_file_info, glob_files, grep_search, find_symbol, run_command, start_background_command, get_background_output, stop_background_command, git_status, git_diff, git_log, git_branch, git_commit, github_cli, get_system_info, todo_write, todo_read) "
+        << "instead of Dust cloud conversation/pod file tools like files__list.\n"
+        << "Engineering workflow: 1) Call analyze_project to inspect structure, build system, instructions, symbols, and compiler availability; "
+        << "2) Edit surgically and run verify_project (commands run with NO forced timeout); "
+        << "3) If the required compiler is missing on the user's PC OR the user asks to compile on GitHub, call github_cloud_compile to compile remotely on GitHub Actions, inspect parsed diagnostics, fix errors, and re-verify; "
+        << "4) Never stop artificially mid-task and always report honest verification results (changed files, build status, tests passed/failed, remaining issues).\n";
     std::string combined = build_combined_instructions();
     if (!combined.empty()) {
         oss << "\n" << combined;
@@ -3594,14 +4122,16 @@ std::string LocalToolExecutor::build_fallback_tool_prompt(bool hybrid_with_mcp) 
         << "then sends you the output in the next message (`<dustcode_tool_result>...`). "
         << "Whenever you need to work on my PC, output one or more blocks in this exact format and wait for `<dustcode_tool_result>`:\n"
         << "<dustcode_tool>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</dustcode_tool>\n"
-        << "Supported local IDE tools (28):\n"
+        << "Supported local IDE tools (33):\n"
+        << "- analyze_project(max_files?, max_symbols?), verify_project(build_command?, focused_test_command?, test_command?, run_tests?, run_static_checks?), parse_errors(output, exit_code?), github_cloud_compile(action?, repo?, branch?, workflow?, runner_os?, wait_for_completion?, download_artifacts?), rollback_edits(mode?)\n"
         << "- get_project_info(), list_drives(), list_dir(path?, recursive?, max_depth?), get_file_info(path)\n"
         << "- read_file(path, offset?, limit?), read_multiple_files(paths, max_lines_per_file?), write_file(path, content), edit_file(path, old_string, new_string, replace_all?, expected_replacements?), apply_patch(patch)\n"
         << "- move_file(source, destination), delete_file(path), revert_file(path, mode?), glob_files(pattern, path?), grep_search(pattern, path?, file_pattern?, literal?, context_lines?, files_only?), find_symbol(symbol, path?, file_pattern?)\n"
-        << "- run_command(command, cwd?, shell?, timeout_sec?), start_background_command(command, cwd?, shell?), get_background_output(job_id), stop_background_command(job_id)\n"
+        << "- run_command(command, cwd?, shell?), start_background_command(command, cwd?, shell?), get_background_output(job_id), stop_background_command(job_id)\n"
         << "- git_status(path?), git_diff(path?, staged?, stat?, file?), git_log(path?, count?, file?), git_branch(action?, name?, path?), git_commit(message, all?, files?, path?)\n"
         << "- github_cli(action, repo?, number?, title?, body?, extra_args?), get_system_info(include_toolchains?, include_processes?)\n"
-        << "- todo_write(todos), todo_read()\n\n";
+        << "- todo_write(todos), todo_read()\n"
+        << "Note: Commands have NO forced timeout. If no local compiler is installed or the user asks to compile on GitHub, call github_cloud_compile.\n\n";
     return oss.str();
 }
 

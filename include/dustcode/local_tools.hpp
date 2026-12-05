@@ -2,6 +2,8 @@
 
 #include "dustcode/config.hpp"
 #include "dustcode/json.hpp"
+#include "dustcode/coding_engine.hpp"
+#include "dustcode/github_cloud_compile.hpp"
 #include "dustcode/os_sandbox.hpp"
 
 #include <atomic>
@@ -68,6 +70,8 @@ struct AuditLogEntry {
 };
 
 struct FileUndoSnapshot {
+    uint64_t transaction_id = 0;
+    std::string transaction_label;
     std::string path;
     std::string previous_content;
     bool had_previous_file = false;
@@ -75,15 +79,31 @@ struct FileUndoSnapshot {
     std::string source_tool;
 };
 
+struct VerificationSummary {
+    bool code_changed = false;
+    bool build_ok = false;
+    std::string build_status = "not_run";
+    std::string focused_tests_status = "not_run";
+    std::string full_tests_status = "not_run";
+    std::string static_check_status = "not_run";
+    std::string cloud_build_status = "not_run";
+    std::string phase = "idle";
+    std::string loop_warning;
+    DiagnosticsReport diagnostics;
+
+    Json to_json() const;
+};
+
 class LocalToolExecutor {
 public:
     using ApprovalCallback = std::function<ApprovalDecision(const ToolApprovalRequest&)>;
     using TodoCallback = std::function<void(const std::vector<TodoItem>&)>;
+    using DiagnosticsCallback = std::function<void(const VerificationSummary&)>;
 
     explicit LocalToolExecutor(std::filesystem::path workspace_root,
                                ApprovalMode approval_mode = ApprovalMode::Suggest,
                                bool allow_outside_workspace = false,
-                               int default_timeout_sec = 60,
+                               int default_timeout_sec = 0,
                                FilesystemScope scope = FilesystemScope::ProjectOnly,
                                std::vector<std::string> allowed_folders = {},
                                SandboxPolicy sandbox_policy = SandboxPolicy::WorkspaceWrite);
@@ -91,6 +111,9 @@ public:
 
     void set_approval_callback(ApprovalCallback cb);
     void set_todo_callback(TodoCallback cb);
+    void set_diagnostics_callback(DiagnosticsCallback cb);
+    void set_cloud_compile_config(AppConfig cfg);
+    AppConfig cloud_compile_config() const;
 
     void set_approval_mode(ApprovalMode mode);
     ApprovalMode approval_mode() const;
@@ -133,6 +156,11 @@ public:
 
     std::vector<FileUndoSnapshot> file_undo_history() const;
     bool revert_last_edit_for_path(const std::string& raw_path, std::string& message_out);
+    uint64_t begin_edit_transaction(std::string label = "turn");
+    bool rollback_last_edit_transaction(std::string& message_out, std::vector<std::string>* reverted_paths_out = nullptr);
+    std::vector<std::string> current_transaction_modified_files() const;
+    VerificationSummary latest_verification() const;
+    void set_coding_phase(const std::string& phase);
 
     std::vector<BackgroundJobStatus> list_background_jobs() const;
     bool stop_background_job(const std::string& job_id, std::string& error_out);
@@ -213,6 +241,11 @@ private:
     ToolExecutionResult tool_todo_write(const Json& args);
     ToolExecutionResult tool_todo_read(const Json& args);
     ToolExecutionResult tool_get_project_info(const Json& args);
+    ToolExecutionResult tool_analyze_project(const Json& args);
+    ToolExecutionResult tool_verify_project(const Json& args, std::atomic<bool>* cancel_flag);
+    ToolExecutionResult tool_parse_errors(const Json& args);
+    ToolExecutionResult tool_github_cloud_compile(const Json& args, std::atomic<bool>* cancel_flag);
+    ToolExecutionResult tool_rollback_edits(const Json& args);
 
     std::filesystem::path workspace_root_;
     mutable std::mutex mutex_;
@@ -229,12 +262,20 @@ private:
     int default_timeout_sec_;
     ApprovalCallback approval_cb_;
     TodoCallback todo_cb_;
+    DiagnosticsCallback diagnostics_cb_;
+    AppConfig cloud_compile_cfg_;
     std::set<std::string> session_always_allowed_;
     std::vector<TodoItem> todos_;
     std::vector<FileUndoSnapshot> undo_history_;
+    uint64_t active_tx_id_ = 1;
+    std::string active_tx_label_ = "session";
+    VerificationSummary latest_verification_;
+    LoopTracker loop_tracker_;
     std::vector<AuditLogEntry> audit_entries_;
     std::filesystem::path audit_log_path_;
     mutable std::unique_ptr<BackgroundProcessManager> bg_manager_;
+
+    void publish_verification(const VerificationSummary& v);
 
     static constexpr size_t kMaxReadFileBytes = 2u * 1024u * 1024u;
     static constexpr size_t kMaxOutputChars = 64u * 1024u;
